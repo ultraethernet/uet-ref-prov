@@ -80,6 +80,12 @@ struct uet_nic_rx_buffer {
 	struct uet_nic_rx_release release;
 };
 
+struct uet_nic_tx_buffer {
+	uint8_t *data;
+	size_t capacity;
+	uint32_t token;
+};
+
 static inline void uet_nic_release_rx_buffer(
 	const struct uet_nic_rx_release *release, uint8_t *data)
 {
@@ -162,7 +168,25 @@ struct uet_nic {
 	int (*nic_rx_acquire)(struct uet_nic *nic,
 			      struct uet_nic_rx_buffer *buffer);
 	unsigned int rx_progress_budget; /* 0/1: one frame per progress */
+	/* Optional set of three callbacks, called on the progress owner.
+	 * A successful acquire returns writable storage of at least the
+	 * requested capacity. A successful submit consumes the reservation,
+	 * including when the adapter transmits asynchronously. Cancel returns
+	 * storage that was acquired but not submitted. Failure to acquire
+	 * leaves no reservation. Failures to submit leave it with the caller.
+	 * ip_offset is relative to data and frame_len includes the CRC.
+	 */
+	int (*nic_tx_acquire)(struct uet_nic *, size_t,
+			      struct uet_nic_tx_buffer *);
+	int (*nic_tx_submit)(struct uet_nic *, struct uet_nic_tx_buffer *,
+			     size_t ip_offset, size_t frame_len);
+	void (*nic_tx_cancel)(struct uet_nic *, struct uet_nic_tx_buffer *);
 };
+
+static inline bool uet_nic_has_tx_buffers(const struct uet_nic *nic)
+{
+	return nic->nic_tx_acquire && nic->nic_tx_submit && nic->nic_tx_cancel;
+}
 
 /*********************************************************************
  * NIC APIs

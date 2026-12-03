@@ -5599,6 +5599,12 @@ static int uet_tx_msg(struct uet_tx_desc *tx_desc)
 	} else
 		flags = UET_PDS_FLAG_NONE;
 
+	if (uet_nic_has_tx_buffers(&uet_ep->uet_domain->uet->nic) &&
+	    tx_desc->buf_desc.type == UET_MSG_BUF_TYPE_CONTIG &&
+	    !(tx_desc->desc_flags & UET_TX_DESC_FLAG_READ_RSP) &&
+	    !(tx_desc->op_flags & FI_INJECT))
+		flags |= UET_PDS_FLAG_STABLE_PAYLOAD;
+
 	max_payload_len = uet_ep->max_payload_len;
 
 	while (tx_desc->remaining_bytes || !tx_desc->transmitted) {
