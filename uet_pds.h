@@ -54,6 +54,7 @@ typedef enum {
 	UET_PDS_FLAG_EAGER_REQ    = 0x04, /* request eager length predition */
 	UET_PDS_FLAG_RETRANSMIT   = 0x08, /* retransmit of pkt  */
 	UET_PDS_FLAG_MAINTAIN_PDC = 0x10, /* don't allow PDC teardown */
+	UET_PDS_FLAG_STABLE_PAYLOAD = 0x20, /* payload valid until PDS retires the packet */
 } uet_pds_tx_flags_t;
 
 /* pds tx som flags */

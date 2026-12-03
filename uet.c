@@ -2430,6 +2430,21 @@ static uet_rc_t uet_msg_client_unexpected(struct uet_context *ctx)
 	return UET_SUCCESS_RC;
 }
 
+static uet_rc_t uet_uud_post_recv(struct uet_context *ctx)
+{
+	ssize_t ret;
+
+	ret = uet_recv(ctx->ep_handle, UET_JOB_ID_ANY, ctx->rx_msg,
+		       ctx->cfg.msg_size, UET_NULL_HANDLE, UET_NULL_HANDLE,
+		       NULL);
+	if (ret < 0) {
+		UET_ERR("uet_recv (uud): %s", fi_strerror(-ret));
+		return UET_ERR_RC;
+	}
+
+	return UET_SUCCESS_RC;
+}
+
 /*
  * UUD datagram test (best-effort, single-packet). A flow-controlled lock-step
  * ping-pong: the client sends one untagged datagram and waits (bounded) for
@@ -2457,13 +2472,8 @@ static uet_rc_t uet_uud_client(struct uet_context *ctx)
 		 * one.
 		 */
 		if (!rx_posted) {
-			ret = uet_recv(ctx->ep_handle, UET_JOB_ID_ANY,
-				       ctx->rx_msg, ctx->cfg.msg_size,
-				       UET_NULL_HANDLE, UET_NULL_HANDLE, NULL);
-			if (ret < 0) {
-				UET_ERR("uet_recv (uud): %s", fi_strerror(-ret));
+			if (uet_uud_post_recv(ctx) != UET_SUCCESS_RC)
 				return UET_ERR_RC;
-			}
 
 			rx_posted = true;
 		}
@@ -2516,28 +2526,18 @@ static uet_rc_t uet_uud_client(struct uet_context *ctx)
 static uet_rc_t uet_uud_server(struct uet_context *ctx)
 {
 	struct fi_cq_data_entry cq_entry;
-	bool rx_posted = false;
 	int ok = 0, quiet = 0, tmo;
 	ssize_t ret;
 	int got;
+
+	if (uet_uud_post_recv(ctx) != UET_SUCCESS_RC)
+		return UET_ERR_RC;
 
 	/* Drain until all datagrams are received or the sender goes quiet.
 	 * Uses two-phase timing. Wait a long time for the FIRST datagram
 	 * then short quiet windows to detect the end of the blast.
 	 */
 	while ((ok < UET_UUD_BLAST_N) && (quiet < UET_UUD_DRAIN_QUIET)) {
-		if (!rx_posted) {
-			ret = uet_recv(ctx->ep_handle, UET_JOB_ID_ANY,
-				       ctx->rx_msg, ctx->cfg.msg_size,
-				       UET_NULL_HANDLE, UET_NULL_HANDLE, NULL);
-			if (ret < 0) {
-				UET_ERR("uet_recv (uud): %s", fi_strerror(-ret));
-				return UET_ERR_RC;
-			}
-
-			rx_posted = true;
-		}
-
 		tmo = (ok == 0) ? UET_UUD_FIRST_TIMEOUT_MS
 				: UET_UUD_RX_TIMEOUT_MS;
 
@@ -2551,7 +2551,6 @@ static uet_rc_t uet_uud_server(struct uet_context *ctx)
 		}
 
 		quiet = 0;
-		rx_posted = false;
 
 		if (cq_entry.len != ctx->cfg.msg_size) {
 			UET_ERR("UUD: bad datagram size = %lu", cq_entry.len);
@@ -2564,6 +2563,13 @@ static uet_rc_t uet_uud_server(struct uet_context *ctx)
 		}
 
 		ok++;
+
+		/* Waiting for the echo's TX completion also drives RX progress.
+		 * Post the next receive before the client can send again.
+		 */
+		if (ok < UET_UUD_BLAST_N &&
+		    uet_uud_post_recv(ctx) != UET_SUCCESS_RC)
+			return UET_ERR_RC;
 
 		/* echo the datagram back over UUD (fire and forget) */
 		ret = uet_send(ctx->ep_handle, ctx->cfg.job_id, ctx->tx_msg,
