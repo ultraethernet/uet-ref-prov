@@ -2,7 +2,8 @@
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
-#include "uet_ref_ring_cons.h"
+
+extern uint32_t uet_ref_ring_cons_advance(uint32_t current, uint32_t reported);
 
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 

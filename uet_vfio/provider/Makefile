@@ -9,6 +9,7 @@
 #
 #     make -C uet_vfio/provider RDMA_BUILD=~/rdma-core/build
 #     LD_PRELOAD=$PWD/uet_vfio/provider/libuet_ref.so ibv_devinfo
+#     make -C uet_vfio/provider RDMA_BUILD=~/rdma-core/build check-ring-cons
 #
 # LD_PRELOAD needs an absolute path or one starting "./", so a bare
 # filename will not work.
@@ -37,6 +38,7 @@ PABI := $(shell sed -n 's/^\#define IBVERBS_PABI_VERSION \([0-9]*\).*/\1/p' \
 
 SO       := libuet_ref-rdmav$(PABI).so
 LINKNAME := libuet_ref.so
+RING_TEST := uet_ref_ring_cons_test
 
 # The uet_ref-abi.h header is the driver's own kernel/user ABI and it lives
 # with the uet_ref kernel driver.
@@ -70,7 +72,13 @@ check:
 $(SO): uet_ref.o
 	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
-uet_ref.o: uet_ref.c uet_ref.h uet_ref_hw.h uet_ref_ring_cons.h $(ABI_DIR)/uet_ref-abi.h
+check-ring-cons: check $(RING_TEST)
+	LD_LIBRARY_PATH="$(abspath $(RDMA_BUILD)/lib)$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}" ./$(RING_TEST)
+
+$(RING_TEST): ../../tests/uet_ref_ring_cons.c uet_ref.o
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+uet_ref.o: uet_ref.c uet_ref.h uet_ref_hw.h $(ABI_DIR)/uet_ref-abi.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
 
 # A stable name to preload. The versioned one records which rdma-core ABI
@@ -80,6 +88,6 @@ $(LINKNAME): $(SO)
 	ln -sf $(SO) $@
 
 clean:
-	rm -f uet_ref.o $(LINKNAME) libuet_ref-rdmav*.so
+	rm -f uet_ref.o $(LINKNAME) libuet_ref-rdmav*.so $(RING_TEST)
 
-.PHONY: all check clean
+.PHONY: all check check-ring-cons clean

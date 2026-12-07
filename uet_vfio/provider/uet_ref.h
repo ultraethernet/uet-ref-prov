@@ -102,6 +102,9 @@ static_assert(offsetof(struct uet_ref_get_context_resp, uet) ==
 	      sizeof(struct ib_uverbs_get_context_resp),
 	      "get_context driver response is not where the kernel writes it");
 
+uint32_t uet_ref_ring_cons_advance(uint32_t current, uint32_t reported)
+	__attribute__((visibility("hidden")));
+
 /* A ring the process owns. The kernel pinned it and the device walks its
  * page list.
  */
