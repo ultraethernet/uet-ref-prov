@@ -1127,6 +1127,26 @@ int uet_progress(uet_domain_handle_t domain_handle);
  */
 int uet_ep_progress(uet_ep_handle_t ep_handle);
 
+/* Storage for one completion queue, using that queue's configured format. */
+struct uet_cq_batch {
+	void *entries;
+	size_t capacity;
+	ssize_t count;
+};
+
+/*
+ * Progress one endpoint once and drain up to capacity entries from each
+ * requested completion queue. NULL omits a queue. Use non-overlapping
+ * storage for requested queues.
+ *
+ * A zero capacity skips reading that queue and sets count to zero.
+ * Each count has uet_cq_read() semantics. If an error is at the head,
+ * count is -FI_EAVAIL and uet_cq_readerr() consumes the error on that CQ.
+ * Returns 0 on success or -FI_EINVAL for invalid arguments.
+ */
+int uet_ep_progress_cqs(uet_ep_handle_t ep_handle, struct uet_cq_batch *tx,
+			struct uet_cq_batch *rx);
+
 /*******************************************************************
  * uet_cq API family
  *******************************************************************/
