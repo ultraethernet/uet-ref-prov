@@ -613,16 +613,18 @@ static int uet_alloc_msg_id(struct uet_instance *uet, uint16_t *msg_id)
 	uint16_t next_msg_id;
 	uint8_t *state, prev_state;
 
-	next_msg_id = uet->msg_id_cb.next_msg_id;
+	/* The cursor is only a hint; the per-ID atomic state claims ownership. */
+	next_msg_id = __atomic_load_n(&uet->msg_id_cb.next_msg_id,
+				       __ATOMIC_RELAXED);
 	for (cnt = 0, state = &uet->msg_id_cb.state[next_msg_id];
 	     cnt <= UET_MAX_MSG_ID; cnt++) {
 		prev_state = __atomic_exchange_n(
 				state, UET_MSG_ID_ALLOCATED, __ATOMIC_SEQ_CST);
 		if (prev_state == UET_MSG_ID_AVAILABLE) {
 			*msg_id = next_msg_id;
-			uet->msg_id_cb.next_msg_id = next_msg_id + 1;
-			if (uet->msg_id_cb.next_msg_id > UET_MAX_MSG_ID)
-				uet->msg_id_cb.next_msg_id = 0;
+			__atomic_store_n(&uet->msg_id_cb.next_msg_id,
+					 (uint16_t)(next_msg_id + 1),
+					 __ATOMIC_RELAXED);
 			return FI_SUCCESS;
 		}
 		if (++next_msg_id > UET_MAX_MSG_ID)
@@ -673,8 +675,10 @@ static struct uet_rx_desc *uet_get_msg_id_rx_desc(struct uet_instance *uet,
  */
 static void uet_dealloc_msg_id(struct uet_instance *uet, uint16_t msg_id)
 {
-	uet->msg_id_cb.state[msg_id] = UET_MSG_ID_AVAILABLE;
 	uet->msg_id_cb.rx_desc[msg_id] = NULL;
+	/* Publish availability only after the previous owner's cleanup. */
+	__atomic_store_n(&uet->msg_id_cb.state[msg_id], UET_MSG_ID_AVAILABLE,
+			 __ATOMIC_RELEASE);
 }
 
 /* insert entry into list of buffered rtr tx descriptors for an endpoint */
@@ -1677,6 +1681,11 @@ static void uet_tx_cq_post_entry(struct uet_tx_desc *tx_desc)
 static void uet_tx_desc_set_err(struct uet_tx_desc *tx_desc, int err_code,
 				uet_tx_desc_state_t desc_state)
 {
+	/* A partially transmitted message can still receive PDS upcalls.
+	 * Complete it only after PDS has retired its outstanding packets. */
+	if (desc_state == UET_TX_DESC_STATE_ERR_COMPLETE && tx_desc->unack_pkts)
+		desc_state = UET_TX_DESC_STATE_ERR;
+
 	tx_desc->err_code = err_code;
 	tx_desc->state = desc_state;
 }
@@ -7712,35 +7721,17 @@ int uet_progress(uet_domain_handle_t domain_handle)
 	return FI_SUCCESS;
 }
 
-ssize_t uet_cq_read(uet_cq_handle_t cq_handle, void *buf, size_t count)
+static ssize_t uet_cq_read_locked(struct uet_cq *cq, void *buf, size_t count)
 {
-	struct uet_cq *cq;
-	struct uet_ep *uet_ep;
-	struct uet_ring *ring;
-	ssize_t cq_count, rd_count, max_rd_count;
+	struct uet_ep *uet_ep = cq->uet_ep;
+	struct uet_ring *ring = &cq->ring;
+	size_t max_rd_count = uet_min((size_t)uet_ring_entry_cnt(ring), count);
+	size_t rd_count;
 	char *buffer = buf;
 
-	cq = (struct uet_cq *) cq_handle;
-	uet_ep = cq->uet_ep;
-
-	pthread_mutex_lock(&uet_ep->data_lock);
-
-	uet_ep_progress_locked(uet_ep);
-
-	ring = &cq->ring;
-	cq_count = uet_ring_entry_cnt(ring);
-	if (cq_count == 0) {
-		pthread_mutex_unlock(&uet_ep->data_lock);
-		return 0;
-	}
-
-	max_rd_count = uet_min(cq_count, count);
 	for (rd_count = 0; rd_count < max_rd_count; rd_count++) {
-		if (uet_cq_is_err_state(ring)) {
-			if (rd_count == 0)
-				rd_count = -FI_EAVAIL;
-			break;
-		}
+		if (uet_cq_is_err_state(ring))
+			return rd_count ? (ssize_t)rd_count : -FI_EAVAIL;
 		if (cq == &uet_ep->send_cq)
 			uet_tx_cq_read_entry(&buffer[rd_count*cq->format_size],
 					     ring);
@@ -7748,9 +7739,42 @@ ssize_t uet_cq_read(uet_cq_handle_t cq_handle, void *buf, size_t count)
 			uet_rx_cq_read_entry(&buffer[rd_count*cq->format_size],
 					     ring);
 	}
-
-	pthread_mutex_unlock(&uet_ep->data_lock);
 	return rd_count;
+}
+
+ssize_t uet_cq_read(uet_cq_handle_t cq_handle, void *buf, size_t count)
+{
+	struct uet_cq *cq = cq_handle;
+	struct uet_ep *uet_ep = cq->uet_ep;
+	ssize_t rc;
+
+	pthread_mutex_lock(&uet_ep->data_lock);
+	uet_ep_progress_locked(uet_ep);
+	rc = uet_cq_read_locked(cq, buf, count);
+	pthread_mutex_unlock(&uet_ep->data_lock);
+	return rc;
+}
+
+int uet_ep_progress_cqs(uet_ep_handle_t ep_handle, struct uet_cq_batch *tx,
+			struct uet_cq_batch *rx)
+{
+	struct uet_ep *uet_ep = ep_handle;
+
+	if (!uet_ep || (tx && tx == rx) ||
+	    (tx && tx->capacity && !tx->entries) ||
+	    (rx && rx->capacity && !rx->entries))
+		return -FI_EINVAL;
+
+	pthread_mutex_lock(&uet_ep->data_lock);
+	uet_ep_progress_locked(uet_ep);
+	if (tx)
+		tx->count = uet_cq_read_locked(&uet_ep->send_cq,
+					      tx->entries, tx->capacity);
+	if (rx)
+		rx->count = uet_cq_read_locked(&uet_ep->recv_cq,
+					      rx->entries, rx->capacity);
+	pthread_mutex_unlock(&uet_ep->data_lock);
+	return FI_SUCCESS;
 }
 
 ssize_t uet_cq_readerr(uet_cq_handle_t cq_handle,
