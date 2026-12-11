@@ -2267,8 +2267,9 @@ static void uet_finalize_core(struct uet_instance *uet)
 	uet_ep_hash_finalize(uet);
 	imp_shim_finalize();
 	uet_domain_free_all(uet);
-	uet_nic_finalize(UET_NIC(uet));
+	/* Return PDS-held RX buffers before closing the NIC. */
 	uet->pds.downcall.finalize(uet);
+	uet_nic_finalize(UET_NIC(uet));
 }
 
 /* init rx descriptor used to track errored msg */
@@ -5601,6 +5602,12 @@ static int uet_tx_msg(struct uet_tx_desc *tx_desc)
 		uet_dsend_init(tx_desc);
 	} else
 		flags = UET_PDS_FLAG_NONE;
+
+	if (uet_nic_has_tx_buffers(&uet_ep->uet_domain->uet->nic) &&
+	    tx_desc->buf_desc.type == UET_MSG_BUF_TYPE_CONTIG &&
+	    !(tx_desc->desc_flags & UET_TX_DESC_FLAG_READ_RSP) &&
+	    !(tx_desc->op_flags & FI_INJECT))
+		flags |= UET_PDS_FLAG_STABLE_PAYLOAD;
 
 	max_payload_len = uet_ep->max_payload_len;
 
