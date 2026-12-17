@@ -130,12 +130,21 @@ int uet_ref_create_qp(struct ib_qp *ibqp,
 	qp->src_id = init_attr->src_id;
 	qp->absolute = true;
 
-	/* a QP number the application chose */
+	/* A QP number the application chose. Core passes it unchecked, so
+	 * the UET layout is checked here, and a relative QP is named within
+	 * a job, so it needs a key.
+	 */
 	if (init_attr->create_flags & IB_QP_CREATE_SOURCE_QPN) {
+		if (init_attr->source_qpn & IB_UVERBS_QPN_UET_RESERVED_MASK)
+			return -EINVAL;
+
 		qp->requested_qpn = init_attr->source_qpn;
 		qp->qpn_requested = true;
 		qp->absolute = !!(init_attr->source_qpn &
 				  IB_UVERBS_QPN_UET_ABSOLUTE_ADDR_BIT);
+
+		if (!qp->absolute && !init_attr->jkey)
+			return -EINVAL;
 	}
 
 	ret = uet_ref_qpn_assign(dev, pd, qp->requested_qpn,
@@ -208,7 +217,7 @@ int uet_ref_create_qp(struct ib_qp *ibqp,
 	qp->handle = (u32)result[0];
 	qp->qpn = qpn;
 	qp->path_mtu = args.path_mtu;
-	qp->state = IB_QPS_RESET;	/* core's modify to RTS follows */
+	qp->state = IB_QPS_RESET;	/* until core's or the caller's modify to RTS */
 	ibqp->qp_num = qpn;
 
 	/* ib_core's resource tracker insists a queue pair name a port */

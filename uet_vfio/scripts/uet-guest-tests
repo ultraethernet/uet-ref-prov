@@ -1,0 +1,195 @@
+#!/bin/bash
+# uet-guest-tests — everything that can be checked from inside the guests.
+set -u
+
+# Only one at a time.
+#
+# Two batteries against the same pair of guests collide: both create queue
+# pairs at the same Resource Index and both run the two-guest transfer
+# between the same two ends, so cells fail for reasons belonging to the
+# other run. That is not hypothetical - it produced an intermittent
+# "general error" that was investigated as a datapath bug for some time.
+#
+# It happens easily, because killing the ssh that started a run does not
+# kill the run: it keeps going on this host, invisible to whoever thinks
+# they stopped it.
+exec 9>/tmp/uet-guest-tests.lock
+if ! flock -n 9; then
+    echo "uet-guest-tests: another run is already in progress:" >&2
+    pgrep -af uet-guest-tests | grep -v "^$$ " >&2
+    exit 2
+fi
+S="-n -o ConnectTimeout=5 -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
+# The provider is not installed anywhere libibverbs looks, so it is
+# preloaded. Its constructor registers it, and libibverbs consults
+# registered drivers before it goes hunting for .driver files.
+L='LD_LIBRARY_PATH=$HOME/rdma/build/lib LD_PRELOAD=$HOME/uet_vfio/provider/libuet_ref.so'
+pass=0; fail=0
+
+g0() { ssh -p 2220 $S edavis@localhost "$1" 2>&1 | grep -v '^Warning: Permanently'; }
+g1() { ssh -p 2221 $S edavis@localhost "$1" 2>&1 | grep -v '^Warning: Permanently'; }
+
+check() { # name, output
+    if echo "$2" | grep -qE 'PASS|OK$|rc=0'; then
+        echo "  PASS  $1"; pass=$((pass+1))
+    else
+        echo "  FAIL  $1"; echo "$2" | tail -5 | sed 's/^/        /'; fail=$((fail+1))
+    fi
+}
+
+echo "=== single-guest tests (guest 0) ==="
+# jobtest, qptest, qpstatetest and loopbacktest were retired: everything
+# they checked is in tests/test_ru.py, which the python cell below
+# runs. What is left is what pyverbs cannot express - a two-thread race and
+# a region's access classes and job binding - plus the two-guest cells.
+for t in dptest mrtest; do
+    check "$t" "$(g0 "sudo env $L timeout 60 ~/$t")"
+done
+echo "  (dptest again, for the two-thread race)"
+check "dptest #2" "$(g0 "sudo env $L timeout 60 ~/dptest")"
+check "dptest #3" "$(g0 "sudo env $L timeout 60 ~/dptest")"
+
+echo "=== python suite (guest 0) ==="
+# Checked on "Ran N tests ... OK" rather than on OK alone. A run that cannot
+# import pyverbs at all - guest without cython, build that skipped the
+# module - prints something the generic check happily matched, so this cell
+# passed for a while without running a single test.
+out=$(g0 "cd ~/rdma && sudo env $L timeout 300 \$HOME/rdma/build/bin/run_tests.py -v tests.test_ru 2>&1 | tail -4")
+if echo "$out" | grep -qE "^Ran [1-9][0-9]* tests" && echo "$out" | grep -qE "^OK"; then
+    echo "  PASS  pyverbs test_ru ($(echo "$out" | grep -oE "Ran [0-9]+ tests"))"
+    pass=$((pass+1))
+else
+    echo "  FAIL  pyverbs test_ru"; echo "$out" | tail -5 | sed "s/^/        /"
+    fail=$((fail+1))
+fi
+
+# The generic upstream modules, which ask this device the same questions
+# they ask every provider. Cheap - a fifth of a second, most of it skipped
+# for want of a second device - and the only thing watching whether the
+# device still answers them the way rdma-core expects.
+out=$(g0 "cd ~/rdma && sudo env $L timeout 300 \$HOME/rdma/build/bin/run_tests.py --dev uet_ref0 tests.test_device tests.test_pd tests.test_mr 2>&1 | tail -4")
+if echo "$out" | grep -qE "^Ran [1-9][0-9]* tests" && echo "$out" | grep -qE "^OK"; then
+    echo "  PASS  pyverbs generic ($(echo "$out" | grep -oE "Ran [0-9]+ tests"))"
+    pass=$((pass+1))
+else
+    echo "  FAIL  pyverbs generic"; echo "$out" | tail -5 | sed "s/^/        /"
+    fail=$((fail+1))
+fi
+
+echo "=== object counts return to baseline ==="
+# The device counts its live objects and the driver publishes them as ib
+# hw_counters, so "did that leak?" is three cats rather than the twelve
+# minute exhaustion run it used to take: create objects, SIGKILL the
+# process so userspace destroys nothing, and see the counts come back.
+out=$(g0 'H=/sys/class/infiniband/uet_ref0/hw_counters
+base=$(cat $H/qps_live $H/cqs_live $H/mrs_live $H/jobs_live | tr "\n" " ")
+sudo -n env LD_LIBRARY_PATH=$HOME/rdma/build/lib LD_PRELOAD=$HOME/uet_vfio/provider/libuet_ref.so $HOME/pairtest recv 10.99.0.2 >/dev/null 2>&1 &
+sleep 4
+during=$(cat $H/qps_live)
+sudo -n pkill -9 pairtest 2>/dev/null
+sleep 5
+after=$(cat $H/qps_live $H/cqs_live $H/mrs_live $H/jobs_live | tr "\n" " ")
+echo "base=[$base] qps_during=$during after=[$after]"
+[ "$base" = "$after" ] && [ "$during" != "0" ] && echo PASS')
+check "live counts return after SIGKILL" "$out"
+
+echo "=== recovery from an abandoned transfer ==="
+# wiretest sends to a peer that is not listening and exits with the
+# transfer still being retried, which used to leave the queue pair holding
+# its Resource Index until the transport gave up - so the next run asking
+# for it was refused. Running it twice is the check.
+check "abandoned transfer, first" "$(g0 "sudo env $L timeout 60 ~/wiretest")"
+check "same Resource Index again" "$(g0 "sudo env $L timeout 60 ~/wiretest")"
+
+echo "=== two-guest transfer ==="
+g1 "sudo env $L timeout 90 ~/pairtest recv 10.99.0.1 > /tmp/o 2>&1; echo rc=\$? >> /tmp/o" &
+p=$!; sleep 4
+o0=$(g0 "sudo env $L timeout 90 ~/pairtest send 10.99.0.2")
+wait $p
+check "pairtest send" "$o0"
+check "pairtest recv" "$(g1 '/bin/cat /tmp/o')"
+
+# Two queue pairs reporting through one completion queue. Every other cell
+# gives each queue pair its own, which cannot show a completion credited to
+# the wrong ring - that only bites once the rings have wrapped, so this
+# runs 48 rounds, several laps past the queue depth.
+#
+# Slower than it looks. Two queue pairs make it likely that a message
+# arrives before its receive is posted, and the target then answers
+# RC_NO_MATCH and the initiator retransmits after a back-off that starts at
+# 50 ms and doubles (SES 3.4.3.6.1). That is the protocol working, not a
+# fault, but it needs a timeout in seconds rather than one that feels
+# generous.
+g1 "sudo env $L timeout 240 ~/sharedcqtest recv 10.99.0.1 > /tmp/o 2>&1; echo rc=\$? >> /tmp/o" &
+p=$!; sleep 4
+o0=$(g0 "sudo env $L timeout 240 ~/sharedcqtest send 10.99.0.2")
+wait $p
+check "shared completion queue, send" "$o0"
+check "shared completion queue, recv" "$(g1 '/bin/cat /tmp/o')"
+
+echo "=== ru_pingpong variants ==="
+run_pp() { # label, extra flags
+    g1 "sudo env $L timeout 60 \$HOME/rdma/build/bin/ibv_ru_pingpong -d uet_ref0 -g 1 -n 5 -s 256 $2 > /tmp/o 2>&1; echo rc=\$? >> /tmp/o" &
+    local p=$!; sleep 4
+    g0 "sudo env $L timeout 60 \$HOME/rdma/build/bin/ibv_ru_pingpong -d uet_ref0 -g 1 -n 5 -s 256 $2 10.99.0.2 > /tmp/o 2>&1; echo rc=\$? >> /tmp/o" >/dev/null
+    wait $p
+    local c=$(g0 '/bin/cat /tmp/o'); local s=$(g1 '/bin/cat /tmp/o')
+    if echo "$c" | grep -q 'rc=0' && echo "$s" | grep -q 'rc=0'; then
+        echo "  PASS  pingpong $1"; pass=$((pass+1))
+    else
+        echo "  FAIL  pingpong $1"; echo "$c" | tail -4 | sed 's/^/    client /'; echo "$s" | tail -4 | sed 's/^/    server /'; fail=$((fail+1))
+    fi
+}
+run_pp "64-bit keys (default)" ""
+run_pp "32-bit keys (-L)"      "-L"
+run_pp "new send API (-N)"     "-N"
+run_pp "scatter/gather (-S 4)" "-S 4"
+run_pp "32-bit immediate"      "-I 32"
+run_pp "64-bit immediate"      "-I 64"
+run_pp "auto QPN (-Q)"         "-Q"
+run_pp "validate buffer (-c)"  "-c"
+run_pp "completion events (-e)" "-e"
+
+echo "=== ru_rma variants ==="
+run_rma() { # label, extra flags, [client-extra]
+    g1 "sudo env $L timeout 60 \$HOME/rdma/build/bin/ibv_ru_rma -d uet_ref0 -g 1 -n 3 $2 > /tmp/o 2>&1; echo rc=\$? >> /tmp/o" &
+    local p=$!; sleep 5
+    g0 "sudo env $L timeout 60 \$HOME/rdma/build/bin/ibv_ru_rma -d uet_ref0 -g 1 -n 3 ${3:-$2} 10.99.0.2 > /tmp/o 2>&1; echo rc=\$? >> /tmp/o" >/dev/null
+    wait $p
+    local c=$(g0 '/bin/cat /tmp/o'); local s=$(g1 '/bin/cat /tmp/o')
+    if echo "$c" | grep -q 'rc=0' && echo "$s" | grep -q 'rc=0'; then
+        echo "  PASS  ru_rma $1"; pass=$((pass+1))
+    else
+        echo "  FAIL  ru_rma $1"; fail=$((fail+1))
+        echo "$c" | grep -viE '^$|^=|^RMA' | tail -3 | sed 's/^/    client /'
+        echo "$s" | grep -viE '^$|^=|^RMA' | tail -3 | sed 's/^/    server /'
+    fi
+    sleep 6
+}
+run_rma "rma_ex64 (default)"      ""
+run_rma "rma (legacy)"            "-t rma"
+run_rma "rma_ex"                  "-t rma_ex"
+run_rma "address table (-A)"      "-A"
+run_rma "job-restricted MR (-J)"  "-J"
+run_rma "user rkey (-u)"          "-u 0x1234"
+run_rma "scatter/gather (-S 4)"   "-S 4"
+run_rma "validate (-c)"           "-c"
+run_rma "completion events (-e)"  "-e"
+run_rma "cloned MR (-D)"          "-D"
+run_rma "cloned MR + job (-D -J)" "-D -J"
+run_rma "cloned MR + rkey (-D -u)" "-D -u 0x1234"
+# absolute addressing needs a distinct JobID per side: the server imports
+# the client's, and one device cannot hold two jobs under one JobID
+run_rma "absolute (-b)"           "-b -j 42" "-b -j 43"
+# A queue pair may run a smaller MTU than the link, and both ends must be
+# given the same one: a read request's first packet has nowhere to carry a
+# payload length, so the size of that chunk is implied by the MTU alone and
+# a target that disagrees answers with the wrong amount of data. Nothing
+# negotiates it - see the runbook's known limits.
+run_rma "path MTU 256 (-m 256)"   "-m 256"
+run_rma "path MTU 512 (-m 512)"   "-m 512"
+run_rma "path MTU 1024 (-m 1024)" "-m 1024"
+
+echo
+echo "TOTAL: $pass passed, $fail failed"
+[ $fail -eq 0 ]

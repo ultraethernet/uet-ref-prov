@@ -120,6 +120,11 @@ struct uet_ref_ring {
 struct uet_ref_ah {
 	struct ibv_ah_ex ah_ex;	/* ah_base.handle is the kernel object id */
 	uint32_t handle;	/* the device's, a work request names it */
+	     /* From ibv_create_ah(): it names only the network address, and a
+	      * work request using it carries the QP number. Otherwise it is
+	      * from ibv_create_ah_ex() and carries the QP number itself.
+	      */
+	bool plain;
 };
 
 struct uet_ref_qp;

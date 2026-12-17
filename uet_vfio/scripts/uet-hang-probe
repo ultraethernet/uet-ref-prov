@@ -1,0 +1,99 @@
+#!/bin/bash
+#
+# Catch the sender while it is hung and find out what it is waiting on.
+#
+# The last capture showed the sender stuck for its whole timeout with PDS
+# reporting nothing wrong - no context errored, no acknowledgement was
+# rejected. So the stall is not always in PDS, and more PDS logging cannot
+# answer it. What can is watching the device's own counters while the test
+# is still stuck, because they split the possibilities three ways:
+#
+#   sq_posted stops advancing   -> the work request was never dequeued;
+#                                  the doorbell or the ring run is at fault
+#   sq_posted moves, cq_posted
+#   does not                    -> submitted and never completed; the
+#                                  transport or the semantic layer
+#   cq_posted moves, the
+#   application sees nothing    -> completed and never delivered; the
+#                                  provider, the ring, or the phase bit
+#
+# Sampling has to happen while it hangs. Reading the counters afterwards
+# says only where it ended, which is what made the earlier captures
+# ambiguous.
+#
+# Context and findings: PDS_FLAKE_INVESTIGATION.md
+#
+# usage: uet-hang-probe <max-iterations>
+set -u
+N=${1:-20}
+S="-n -o ConnectTimeout=5 -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
+# The provider is not installed anywhere libibverbs looks, so it is
+# preloaded. Its constructor registers it, and libibverbs consults
+# registered drivers before it goes hunting for .driver files.
+L='LD_LIBRARY_PATH=$HOME/rdma/build/lib LD_PRELOAD=$HOME/uet_vfio/provider/libuet_ref.so'
+
+g0() { ssh -p 2220 $S edavis@localhost "$1" 2>/dev/null; }
+g1() { ssh -p 2221 $S edavis@localhost "$1" 2>/dev/null; }
+
+SNAP='H=/sys/class/infiniband/uet_ref0/hw_counters; printf "sq=%s rq=%s cq=%s ovr=%s dbrej=%s db=%s qps=%s\n" $(cat $H/sq_posted) $(cat $H/rq_posted) $(cat $H/cq_posted) $(cat $H/cq_overruns) $(cat $H/db_rejected) $(cat $H/doorbells) $(cat $H/qps_live)'
+
+for i in $(seq 1 "$N"); do
+    m0=$(wc -l < /tmp/uet_dev0.log)
+
+    g0 "sudo env $L timeout 40 ~/wiretest" >/dev/null 2>&1
+    g0 "sudo env $L timeout 40 ~/wiretest" >/dev/null 2>&1
+
+    g1 "sudo env $L timeout 90 ~/pairtest recv 10.99.0.1 >/dev/null 2>&1" &
+    p=$!; sleep 4
+    g0 "sudo env $L timeout 90 ~/pairtest send 10.99.0.2" >/dev/null 2>&1
+    wait $p
+
+    # the cell that hangs, with both sides running detached so they can be
+    # watched rather than waited on
+    g1 "sudo env $L timeout 70 ~/sharedcqtest recv 10.99.0.1 > /tmp/r 2>&1; echo rc=\$? >> /tmp/r" &
+    pr=$!
+    sleep 4
+    g0 "sudo env $L timeout 70 ~/sharedcqtest send 10.99.0.2 > /tmp/s 2>&1; echo rc=\$? >> /tmp/s" &
+    ps_=$!
+
+    # sample both ends while they run; a healthy run finishes in ~10s, so
+    # anything still going at 20s is the case of interest
+    series0=""; series1=""
+    for t in $(seq 1 12); do
+        sleep 5
+        kill -0 $ps_ 2>/dev/null || break
+        series0="$series0
+        t=${t}0s g0 $(g0 "$SNAP")"
+        series1="$series1
+        t=${t}0s g1 $(g1 "$SNAP")"
+    done
+
+    wait $ps_ 2>/dev/null
+    wait $pr 2>/dev/null
+
+    snd=$(g0 '/bin/cat /tmp/s' | grep -E "PASS|FAIL" | head -1)
+    rcv=$(g1 '/bin/cat /tmp/r' | grep -E "PASS|FAIL" | head -1)
+
+    if [ "${snd#PASS}" != "$snd" ] && [ "${rcv#PASS}" != "$rcv" ]; then
+        echo "iteration $i: pass"
+        sleep 3
+        continue
+    fi
+
+    echo "iteration $i: FAIL  sender[$snd] receiver[$rcv]"
+    echo "    --- sender counters while hung ---$series0"
+    echo "    --- receiver counters while hung ---$series1"
+    echo "    --- sender last words ---"
+    g0 '/bin/cat /tmp/s' | tail -6 | sed 's/^/    /'
+    echo "    --- receiver last words ---"
+    g1 '/bin/cat /tmp/r' | tail -6 | sed 's/^/    /'
+    echo "    --- sender device log, non-noise ---"
+    tail -n +$((m0+1)) /tmp/uet_dev0.log | sed 's/\x1b\[[0-9;]*m//g' \
+        | grep -viE "dest MAC mismatch|invalid Rx packet|retransmit|Next-Hop|Destination IPv4|Next-Hop IPv4|Next-Hop MAC" \
+        | tail -20 | sed 's/^/    /'
+    echo DONE
+    exit 0
+done
+
+echo "no failure in $N iterations"
+echo DONE

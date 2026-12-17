@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+#
+# check-registers — does REGISTERS.md still describe uet_dev_abi.h?
+#
+# Runs on the workstation, from the repository root. Takes no arguments.
+#
+# The header is the contract and the document explains it, so the document
+# is the half that goes stale: a register added without a row is invisible
+# to anyone reading the map, and a row left behind after a rename sends
+# them to an offset that means something else now. Neither shows up in a
+# build or a test.
+#
+# Checks, per BAR: every define has a row, every row has a define, and the
+# names agree. Then the things that are not registers but are still part of
+# the ABI - capability bits, admin opcodes, both sets of status codes, the
+# limits, and the ABI version in the document's header.
+#
+# Exit 0 when the document agrees with the header, 1 otherwise.
+import re
+import sys
+
+HDR = 'uet_vfio/uet_dev_abi.h'
+DOC = 'uet_vfio/REGISTERS.md'
+
+try:
+    hdr = open(HDR).read()
+    doc = open(DOC).read()
+except OSError as e:
+    sys.exit("run me from the repository root: %s" % e)
+
+bad = 0
+
+
+def fail(msg):
+    global bad
+    bad += 1
+    print("  " + msg)
+
+
+def defines(prefix):
+    """offset -> short name, for one register namespace
+
+    Registers are written with three hex digits and admin opcodes with
+    four, which is the only thing separating UET_DEV_ADMIN_CQ_CREATE
+    (0x0060, a command) from a BAR2 register at 0x060.
+    """
+    out = {}
+    for m in re.finditer(r'^#define\s+(%s\w+)\s+(0x[0-9a-fA-F]{1,3})\b' % prefix,
+                         hdr, re.M):
+        out[int(m.group(2), 16)] = m.group(1)[len(prefix):]
+    return out
+
+
+def section(start, end):
+    """offset -> name, from one BAR's table in the document"""
+    i = doc.find(start)
+    j = doc.find(end, i) if i >= 0 else -1
+    if i < 0 or j < 0:
+        sys.exit("cannot find the %r section in %s" % (start, DOC))
+    out = {}
+    for m in re.finditer(r'^\s*(0x[0-9a-fA-F]+)\s*│\s*(\S+)', doc[i:j], re.M):
+        out[int(m.group(1), 16)] = m.group(2)
+    return out
+
+
+def compare(label, h, d, ignore=()):
+    print("%s: %d registers" % (label, len(h)))
+    for off in sorted(h):
+        if off not in d:
+            fail("0x%03x %s is in the header and not the document" % (off, h[off]))
+        elif h[off] != d[off]:
+            fail("0x%03x document says %s, header says %s" % (off, d[off], h[off]))
+    for off in sorted(d):
+        if off not in h and d[off] not in ignore \
+                and not d[off].startswith('unused'):
+            fail("0x%03x %s is in the document and not the header" % (off, d[off]))
+
+
+compare("BAR0 status region", defines('UET_DEV_REG_'),
+        section('## 2. BAR0', '## 3. BAR1'), ignore=())
+
+bar2 = {}
+for p in ('UET_DEV_TX_', 'UET_DEV_RX_', 'UET_DEV_ADMIN_SQ_', 'UET_DEV_ADMIN_CQ_'):
+    for off, name in defines(p).items():
+        bar2[off] = p[len('UET_DEV_'):] + name
+compare("BAR2 control region", bar2,
+        section('## 4. BAR2', '## 5. BAR3'), ignore=())
+
+print("ABI, capabilities, commands, limits")
+
+m = re.search(r'#define\s+UET_DEV_ABI_MAJOR\s+(\d+)', hdr)
+n = re.search(r'#define\s+UET_DEV_ABI_MINOR\s+(\d+)', hdr)
+if not m or not n:
+    fail("cannot find UET_DEV_ABI_MAJOR/MINOR in the header")
+else:
+    want = "%s.%s" % (m.group(1), n.group(1))
+    if ("Device ABI %s." % want) not in doc:
+        fail("the document does not say 'Device ABI %s.'" % want)
+
+for rx, what in (
+        (r'^#define\s+UET_DEV_CAP_(\w+)\s', 'capability bit'),
+        (r'^#define\s+UET_DEV_ADMIN_(\w+)\s+0x[0-9a-fA-F]{4}\b', 'admin command'),
+        (r'^#define\s+UET_DEV_ADMIN_ST_(\w+)\s', 'admin status'),
+        (r'^#define\s+UET_DEV_WC_(\w+)\s', 'completion status'),
+        (r'^#define\s+(UET_DEV_MAX_\w+|UET_DEV_NUM_\w+)\s', 'limit')):
+    for mm in re.finditer(rx, hdr, re.M):
+        name = mm.group(1)
+        if name.startswith('ST_'):
+            name = name[3:]
+        if name not in doc and name.replace('UET_DEV_', '') not in doc:
+            fail("%s %s is undocumented" % (what, name))
+
+if bad:
+    print("\n%d disagreement(s) between %s and %s" % (bad, DOC, HDR))
+    sys.exit(1)
+print("\nthe document agrees with the header")

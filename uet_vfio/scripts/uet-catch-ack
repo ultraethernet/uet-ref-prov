@@ -1,0 +1,65 @@
+#!/bin/bash
+#
+# Catch the shared-completion-queue failure and show why the sender is
+# rejecting the acknowledgements it is being sent.
+#
+# The receiver logs "duplicate PSN ... (ACK retransmit)" for exactly the
+# PSNs the sender keeps retransmitting, so the acknowledgements arrive and
+# the sender throws them away. uet_pds_process_ack() has five ways to do
+# that and each says something different; this pulls those lines out
+# rather than a blind tail, which is what hid them last time.
+#
+# Context and findings: PDS_FLAKE_INVESTIGATION.md
+#
+# usage: uet-catch-ack <max-iterations>
+set -u
+N=${1:-10}
+S="-n -o ConnectTimeout=5 -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
+# The provider is not installed anywhere libibverbs looks, so it is
+# preloaded. Its constructor registers it, and libibverbs consults
+# registered drivers before it goes hunting for .driver files.
+L='LD_LIBRARY_PATH=$HOME/rdma/build/lib LD_PRELOAD=$HOME/uet_vfio/provider/libuet_ref.so'
+REJECT='invalid PDC|invalid CACK|invalid ACK PSN|invalid forward PDC|dpdcid'
+
+g0() { ssh -p 2220 $S edavis@localhost "$1" 2>/dev/null; }
+g1() { ssh -p 2221 $S edavis@localhost "$1" 2>/dev/null; }
+
+for i in $(seq 1 "$N"); do
+    m0=$(wc -l < /tmp/uet_dev0.log)
+
+    g0 "sudo env $L timeout 40 ~/wiretest" >/dev/null 2>&1
+    g0 "sudo env $L timeout 40 ~/wiretest" >/dev/null 2>&1
+
+    g1 "sudo env $L timeout 90 ~/pairtest recv 10.99.0.1 >/dev/null 2>&1" &
+    p=$!; sleep 4
+    g0 "sudo env $L timeout 90 ~/pairtest send 10.99.0.2" >/dev/null 2>&1
+    wait $p
+
+    g1 "sudo env $L timeout 100 ~/sharedcqtest recv 10.99.0.1 >/dev/null 2>&1" &
+    p=$!; sleep 4
+    snd=$(g0 "sudo env $L timeout 100 ~/sharedcqtest send 10.99.0.2" 2>&1 | grep -E "PASS|FAIL" | head -1)
+    wait $p
+
+    if [ "${snd#PASS}" != "$snd" ]; then
+        echo "iteration $i: pass"
+        sleep 3
+        continue
+    fi
+
+    echo "iteration $i: FAIL [$snd]"
+    echo "--- every acknowledgement the sender rejected, in order ---"
+    tail -n +$((m0+1)) /tmp/uet_dev0.log | sed 's/\x1b\[[0-9;]*m//g' \
+        | grep -nE "$REJECT" | head -40
+    echo "--- how many of each ---"
+    tail -n +$((m0+1)) /tmp/uet_dev0.log | sed 's/\x1b\[[0-9;]*m//g' \
+        | grep -oE "$REJECT" | sort | uniq -c
+    echo "--- first 20 sender lines that are not retransmit noise ---"
+    tail -n +$((m0+1)) /tmp/uet_dev0.log | sed 's/\x1b\[[0-9;]*m//g' \
+        | grep -viE "dest MAC mismatch|invalid Rx packet|retransmit|Next-Hop|Destination IPv4" \
+        | head -20
+    echo DONE
+    exit 0
+done
+
+echo "no failure in $N iterations"
+echo DONE

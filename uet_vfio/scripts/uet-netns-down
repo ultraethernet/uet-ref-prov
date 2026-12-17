@@ -1,0 +1,40 @@
+#!/bin/bash
+#
+# uet-netns-down — remove the uet0/uet1 namespaces and the veth pair.
+#
+# Idempotent, and it does not hide its failures. A half-removed topology is
+# what makes the next uet-netns-up die with "RTNETLINK answers: File
+# exists" - a message that arrives minutes later, names nothing useful, and
+# reads as a kernel problem rather than as ours.
+set -u
+
+# The pair lives in a namespace when the topology is up, and in the host
+# namespace when a previous run was interrupted between creating it and
+# moving it. Deleting either end takes both, so try everywhere it can be.
+for ns in uet0 uet1; do
+    ip netns list 2>/dev/null | grep -qw "$ns" || continue
+    ip -n "$ns" link del veth0 2>/dev/null
+    ip -n "$ns" link del veth1 2>/dev/null
+done
+ip link del veth0 2>/dev/null
+ip link del veth1 2>/dev/null
+
+for ns in uet0 uet1; do
+    ip netns list 2>/dev/null | grep -qw "$ns" || continue
+    ip netns del "$ns" || echo "uet-netns-down: cannot remove $ns" >&2
+done
+
+# Say what is left rather than claiming success. A namespace holds on while
+# any process still has it open, so "cannot remove" usually means something
+# is still running in it.
+left=""
+ip netns list 2>/dev/null | grep -qwE 'uet0|uet1' && left="namespaces"
+ip -o link show veth0 >/dev/null 2>&1 && left="${left:+$left, }veth0"
+ip -o link show veth1 >/dev/null 2>&1 && left="${left:+$left, }veth1"
+
+if [ -n "$left" ]; then
+    echo "uet-netns-down: still present: $left" >&2
+    exit 1
+fi
+
+echo "torn down"

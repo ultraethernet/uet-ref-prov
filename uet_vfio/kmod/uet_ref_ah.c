@@ -54,15 +54,19 @@ int uet_ref_create_ah(struct ib_ah *ibah,
 	u64 result[2];
 	int ret;
 
-	/* A peer on this transport is an address and a queue pair together,
-	 * so an address alone is not one: refuse rather than build a handle
-	 * that resolves to whoever happens to answer.
+	/* A peer on this transport is an address and a queue pair together.
+	 * An extended AH carries both, and core passes its QP number through
+	 * unchecked, so the UET layout is checked here. A plain AH names only
+	 * the address, and every work request using it carries the QP number.
 	 */
-	if (!init_attr->ah_attr_ex)
+	if (init_attr->ah_attr_ex &&
+	    (init_attr->ah_attr_ex->remote_qpn &
+	     IB_UVERBS_QPN_UET_RESERVED_MASK))
 		return -EINVAL;
 
 	uet_ref_addr_from_rdma_ah(&addr, init_attr->ah_attr,
-				  init_attr->ah_attr_ex->remote_qpn);
+				  init_attr->ah_attr_ex ?
+				  init_attr->ah_attr_ex->remote_qpn : 0);
 
 	ret = uet_ref_admin_cmd(dev, UET_DEV_ADMIN_AH_CREATE, param, 1, &addr,
 				sizeof(addr), result);

@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+#
+# check-mirror — do rdma-core's copies of the core uapi headers still match
+# the kernel they were taken from?
+#
+#   check-mirror [<kernel tree>] [--fix]
+#
+# The kernel tree defaults to $UET_KERNELDIR, or ~/rdma-next. Needs to see
+# both trees, so run it wherever the kernel tree is - on idaho that is
+#
+#     check-mirror ~/rdma-p6
+#
+# rdma-core keeps its own copy of the kernel's uapi headers. Nothing
+# enforces that the two agree, and nothing can from inside one build: each
+# side compiles perfectly well against its own copy. What a drifted mirror
+# looks like, from several of them now: a comment the reviewer fixed on one
+# side quietly lives on in the other and is copied back later; or the
+# provider asks for an attribute id the driver renumbered, and fails to
+# open the device. Neither reads as a header problem.
+#
+# Every instance so far came from an amendment - a comment corrected in a
+# commit that had already landed, which touches the kernel and nothing
+# else. Rebasing does not catch it, review does not catch it, and the build
+# cannot.
+#
+# With --fix the rdma-core copy is rewritten from the kernel instead of
+# being reported. That is always the right repair: it is a copy, so there
+# is never anything in it worth keeping.
+#
+# This used to have a second mode, comparing rdma-core's copy of
+# uet_ref-abi.h against the authoritative one beside the driver. That
+# mirror no longer exists: the provider moved to uet_vfio/provider and
+# includes the driver's header directly, so there is only one copy and
+# nothing left to drift.
+#
+# Exit 0 when the copies agree, 1 otherwise.
+import difflib
+import os
+import sys
+
+# Only the headers this project changes. kernel-headers/ as a whole is a
+# periodic snapshot of upstream and lags it for reasons that have nothing
+# to do with us - six of them are adrift today, ib_user_mad.h by 95 lines.
+# Reporting those would bury the one line that matters and teach whoever
+# runs this to ignore it.
+HEADERS = [
+    'ib_user_verbs.h',
+    'ib_user_ioctl_verbs.h',
+    'ib_user_ioctl_cmds.h',
+]
+
+FIX = "--fix" in sys.argv[1:]
+args = [a for a in sys.argv[1:] if a != "--fix"]
+
+KERNEL = os.path.expanduser(
+    args[0] if args else os.environ.get('UET_KERNELDIR', '~/rdma-next'))
+
+
+def find_rdma_core():
+    for c in ('/Volumes/work/sync/uec/rdma-core.fork/wt_uet',
+              os.path.expanduser('~/sync/uec/rdma-core.fork/wt_uet')):
+        if os.path.isdir(c):
+            return c
+    sys.exit("cannot find the rdma-core worktree")
+
+
+RDMA_CORE = find_rdma_core()
+
+if not os.path.isdir(KERNEL):
+    sys.exit("no kernel tree at %s (pass one, or set UET_KERNELDIR)" % KERNEL)
+
+bad = 0
+for name in HEADERS:
+    src = os.path.join(KERNEL, 'include', 'uapi', 'rdma', name)
+    dst = os.path.join(RDMA_CORE, 'kernel-headers', 'rdma', name)
+    try:
+        a = open(src).read()
+        b = open(dst).read()
+    except OSError as e:
+        print("MIRROR: cannot read a copy: %s" % e)
+        bad += 1
+        continue
+
+    if a == b:
+        continue
+
+    if FIX:
+        open(dst, "w").write(a)
+        print("re-synced %s" % dst)
+        continue
+
+    bad += 1
+    print("MIRROR: %s has drifted from the kernel" % name)
+    print("  kernel:    %s" % src)
+    print("  rdma-core: %s" % dst)
+    print()
+    sys.stdout.writelines(difflib.unified_diff(
+        a.splitlines(keepends=True), b.splitlines(keepends=True),
+        fromfile='kernel', tofile='rdma-core', n=1))
+    print()
+
+if bad and not FIX:
+    print("to re-sync:  check-mirror %s --fix" % KERNEL)
+
+sys.exit(1 if bad and not FIX else 0)

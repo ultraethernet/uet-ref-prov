@@ -44,6 +44,7 @@ enum uet_ref_hw_wr_flags {
 	UET_REF_HW_WR_SIGNALED	= 1 << 0,
 	UET_REF_HW_WR_IMM64	= 1 << 1,
 	UET_REF_HW_WR_AH	= 1 << 2, /* addr_index is an ah handle */
+	UET_REF_HW_WR_QPN	= 1 << 3, /* the peer's QPN is remote_qpn */
 };
 
 enum uet_ref_hw_cqe_flags {
@@ -82,7 +83,7 @@ struct uet_ref_hw_wqe {
 	      * means the one the queue pair was created with.
 	      */
 	uint32_t jkey;
-	uint32_t rsvd0;
+	uint32_t remote_qpn;		/* with UET_REF_HW_WR_QPN */
 	uint64_t imm;
 	uint64_t remote_addr;
 	uint64_t remote_key;

@@ -392,6 +392,60 @@ uet_addr_handle_t uet_dev_ah_av(struct uet_dev *dev,
 	return ah->av;
 }
 
+/* The address of an AH with the QP number a work request gave instead of
+ * the AH's own. Each QP number gets its own library address, since the QP
+ * number is part of it.
+ */
+uet_addr_handle_t uet_dev_ah_qpn_av(struct uet_dev *dev,
+				    struct uet_dev_ah *ah,
+				    uint32_t qpn)
+{
+	struct uet_dev_admin_addr addr;
+	struct uet_dev_ah_qpn *q;
+	int rc;
+
+	for (q = ah->qpns; q != NULL; q = q->next) {
+		if (q->qpn == qpn)
+			return q->av;
+	}
+
+	q = calloc(1, sizeof(*q));
+	if (q == NULL)
+		return NULL;
+
+	addr = ah->addr;
+	addr.remote_qpn = qpn;
+	uet_dev_addr_build(dev, &addr, &q->ua);
+
+	rc = uet_av_insert(dev->domain_handle, &q->ua, &q->av);
+	if (rc != FI_SUCCESS) {
+		fprintf(stderr, "uet_dev: uet_av_insert failed (%d)\n", rc);
+		free(q);
+		return NULL;
+	}
+
+	q->qpn = qpn;
+	q->next = ah->qpns;
+	ah->qpns = q;
+
+	return q->av;
+}
+
+/* free what an AH holds besides itself */
+void uet_dev_ah_release(struct uet_dev_ah *ah)
+{
+	struct uet_dev_ah_qpn *q;
+
+	if (ah->av != NULL)
+		uet_av_remove(ah->av);
+
+	while ((q = ah->qpns) != NULL) {
+		ah->qpns = q->next;
+		uet_av_remove(q->av);
+		free(q);
+	}
+}
+
 uint32_t uet_dev_ah_create(struct uet_dev *dev,
 			   uint32_t pd,
 			   struct uet_dev_admin_addr *addr,
@@ -428,8 +482,7 @@ uint32_t uet_dev_ah_destroy(struct uet_dev *dev,
 	if (ah == NULL)
 		return UET_DEV_ADMIN_ST_ENOENT;
 
-	if (ah->av != NULL)
-		uet_av_remove(ah->av);
+	uet_dev_ah_release(ah);
 
 	memset(ah, 0, sizeof(*ah));
 

@@ -166,6 +166,10 @@ int uet_ref_job_addr_insert(struct ib_job *ibjob,
 	struct uet_dev_admin_addr addr;
 	u64 param[3] = { job->handle, index, 0 };
 
+	/* core passes the QP number through unchecked */
+	if (ah_attr->remote_qpn & IB_UVERBS_QPN_UET_RESERVED_MASK)
+		return -EINVAL;
+
 	uet_ref_addr_from_rdma(&addr, ah_attr);
 
 	return uet_ref_admin_cmd(dev, UET_DEV_ADMIN_ADDR_INSERT, param,

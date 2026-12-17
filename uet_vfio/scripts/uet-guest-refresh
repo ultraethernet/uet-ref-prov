@@ -1,0 +1,195 @@
+#!/bin/bash
+#
+# uet-guest-refresh — put current source into the guests and rebuild it.
+#
+#   usage: uet-guest-refresh [--clean] [0|1|both]   (default both)
+#
+# Both halves, every time. The kernel module and the provider share three
+# headers and a device ABI revision, and refreshing one without the other
+# produces failures that look like protocol bugs: a stale module answering a
+# current provider is indistinguishable, from userspace, from a device that
+# is genuinely broken.
+#
+# The kernel module is built on this machine against the kernel tree the
+# guests are running ($UET_KERNELDIR, default ~/rdma-next) and copied in;
+# the guests build only userspace. A guest running some other kernel is an
+# error rather than something to paper over.
+#
+# The source is mirrored with rsync and the build directory is kept, so a
+# refresh rebuilds what changed rather than everything. That is the whole
+# cost of this script: a from-scratch cmake+ninja is ~83 s per guest and an
+# incremental one is well under a second, against a file transfer of about
+# a second either way. Deleting the tree was costing 90% of the cycle to
+# avoid a problem rsync --delete solves properly.
+#
+# --clean forces the old behaviour - throw the trees away and build from
+# scratch. Reach for it when a build looks stale rather than editing this.
+#
+set -u
+
+RP=$HOME/sync/uec/uet-ref-prov.fork/wt_pds
+RC=$HOME/sync/uec/rdma-core.fork/wt_uet
+S="-o ConnectTimeout=5 -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
+
+CLEAN=0
+if [ "${1:-}" = "--clean" ]; then
+    CLEAN=1
+    shift
+fi
+
+case "${1:-both}" in
+    0) GUESTS="0" ;;
+    1) GUESTS="1" ;;
+    *) GUESTS="0 1" ;;
+esac
+
+[ $CLEAN -eq 1 ] && echo "=== clean: trees will be rebuilt from scratch ==="
+
+# The kernel module is built here, not in the guests, and once for both.
+#
+# It used to be built in each guest against that guest's running kernel,
+# which worked while that kernel was the distro's and its headers came from
+# a package. The guests now run a kernel built on this machine, and the
+# module tree installed into them deliberately has no build/ link - it would
+# point at a directory that exists only here. So the module is built against
+# that tree, here, and copied in.
+KDIR=${UET_KERNELDIR:-$HOME/rdma-next}
+KBUILD=/tmp/uet-kmod-build
+KO=$KBUILD/uet_vfio/kmod/uet_ref.ko
+
+echo "=== kernel module: building against $KDIR ==="
+[ -d "$KDIR" ] || { echo "no kernel tree at $KDIR (set UET_KERNELDIR)" >&2; exit 1; }
+rm -rf $KBUILD && mkdir -p $KBUILD
+# uet_vfio whole: the module includes uet_dev_abi.h from one directory up
+cp -a "$RP/uet_vfio" $KBUILD/ || exit 1
+make -C $KBUILD/uet_vfio/kmod KERNELDIR="$KDIR" >/tmp/kmod-build.log 2>&1 || {
+    echo "KMOD BUILD FAILED"; tail -20 /tmp/kmod-build.log; exit 1; }
+KVER=$(modinfo -F vermagic "$KO" | awk '{print $1}')
+echo "kmod: $KVER"
+
+rm -f /tmp/uet-refresh-rc-*
+
+for i in $GUESTS; do
+(
+    trap 'echo $? > /tmp/uet-refresh-rc-'"$i" EXIT
+    P=222$i
+    E="ssh -p $P $S"
+
+    if [ $CLEAN -eq 1 ]; then
+        ssh -p $P $S edavis@localhost 'sudo rm -rf ~/rdma ~/uet_vfio' || exit 1
+    fi
+
+    echo "=== guest $i: syncing ==="
+    # --delete so a file removed upstream is removed here too. Without it a
+    # retired test keeps building from a source that no longer exists, which
+    # is the one thing the old rm -rf did that a plain copy does not.
+    #
+    # /build is excluded, which also protects it from --delete: that is the
+    # directory whose survival makes this fast. /.git is excluded because
+    # nothing in the guest reads it and it is most of the bytes.
+    rsync -a --delete --exclude=/.git --exclude=/build -e "$E" \
+        "$RC/" edavis@localhost:rdma/ || exit 1
+    rsync -a --delete --mkpath -e "$E" \
+        "$RP/uet_vfio/kmod/" edavis@localhost:uet_vfio/kmod/ || exit 1
+    rsync -a -e "$E" \
+        "$RP/uet_vfio/uet_dev_abi.h" edavis@localhost:uet_vfio/ || exit 1
+    # The standalone C tests. They used to arrive inside the rdma-core tree
+    # and be picked up for free; they are this project's, not the provider's,
+    # so they travel on their own now. Only the sources - the rest of
+    # scripts/ runs on the host and has no business in a guest.
+    rsync -a --delete --mkpath -e "$E" \
+        --include='uet_ref_*_test.c' --exclude='*' \
+        "$RP/uet_vfio/scripts/" edavis@localhost:uet_vfio/scripts/ || exit 1
+    # The provider. It used to be a directory inside rdma-core and arrived
+    # with that tree; it is this project's now, so it travels on its own.
+    rsync -a --delete --mkpath -e "$E" \
+        "$RP/uet_vfio/provider/" edavis@localhost:uet_vfio/provider/ || exit 1
+
+    # The module built above, copied in - but only if this guest is running
+    # the kernel it was built for. A module for the other kernel does not
+    # load, and that presents as a device which never appears rather than
+    # as the version mismatch it is.
+    grel=$(ssh -p $P $S edavis@localhost 'uname -r' 2>/dev/null)
+    if [ "$grel" != "$KVER" ]; then
+        echo "guest $i runs $grel, module was built for $KVER" >&2
+        exit 1
+    fi
+    ssh -p $P $S edavis@localhost 'sudo rmmod uet_ref 2>/dev/null; mkdir -p ~/kmod' \
+        >/dev/null 2>&1
+    scp -q -P $P $S "$KO" edavis@localhost:kmod/uet_ref.ko || exit 1
+    echo "=== guest $i: module installed ($KVER) ==="
+
+    echo "=== guest $i: building ==="
+    ssh -p $P $S edavis@localhost 'bash -s' <<'IN'
+set -e
+# pyverbs is built only if cython is present, and it is what the python
+# test suite needs. A guest without it builds cleanly and silently has no
+# tests, so put it in rather than discovering that from a vacuous pass.
+python3 -c "import Cython" 2>/dev/null || {
+    sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq >/tmp/apt.log 2>&1
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq cython3 python3-dev >>/tmp/apt.log 2>&1 \
+        || echo "WARNING: cython3 not installed; pyverbs will be skipped"
+}
+
+cd ~/rdma
+# uprot links libuet_verbs.so, which is not present here.
+#
+# The mtime is put back afterwards. rsync restores this file every refresh
+# (the sed makes it differ from the host's), and cmake keys the whole
+# reconfigure on its mtime - so without this, every refresh pays a cmake
+# regeneration for an edit that is always the same one. Restoring the mtime
+# rsync set means cmake re-runs when the host's CMakeLists.txt genuinely
+# changed, and not otherwise.
+cp -p CMakeLists.txt /tmp/cml.stamp
+sed -i 's|^add_subdirectory(providers/uprot)|# uprot excluded in the guest|' CMakeLists.txt
+touch -r /tmp/cml.stamp CMakeLists.txt
+
+# cmake regenerates build.ninja by itself when it needs to, so this only
+# runs when there is no build directory yet
+[ -f build/build.ninja ] || \
+    cmake -GNinja -B build -DCMAKE_BUILD_TYPE=Release . >/tmp/rdma-cmake.log 2>&1 || \
+    { echo "CMAKE FAILED"; tail -20 /tmp/rdma-cmake.log; exit 1; }
+ninja -C build >/tmp/rdma-build.log 2>&1 || { echo "RDMA BUILD FAILED"; tail -30 /tmp/rdma-build.log; exit 1; }
+
+# The provider is built separately, against the rdma-core build directory
+# rather than inside it: rdma-core carries none of this driver any more.
+# Nothing is installed - the test scripts reach it with LD_PRELOAD, which
+# works because a provider registers itself from a constructor and
+# libibverbs checks registered drivers before it looks for .driver files.
+make -C ~/uet_vfio/provider RDMA_BUILD=$HOME/rdma/build >/tmp/prov-build.log 2>&1 \
+    || { echo "PROVIDER BUILD FAILED"; tail -20 /tmp/prov-build.log; exit 1; }
+echo "provider: $(ls -la ~/uet_vfio/provider/libuet_ref-rdmav*.so | awk '{print $6,$7,$8,$9}')"
+
+# The standalone C tests live with this project's scripts, not in rdma-core:
+# they are not upstreamed with the provider. Every binary is removed
+# first: rsync --delete takes a retired test's source away, but nothing
+# takes the binary away, and a battery cell happily runs a months-old
+# executable that no longer has a source to explain it.
+rm -f ~/*test
+for t in dp wire pair mr sharedcq; do
+    src=~/uet_vfio/scripts/uet_ref_${t}_test.c
+    [ -f $src ] || continue
+    gcc -O2 -o ~/${t}test $src -I$HOME/rdma/build/include -L$HOME/rdma/build/lib -libverbs 2>/dev/null \
+        && echo "built ${t}test"
+done
+IN
+    # A build that is only in the page cache does not survive the guest
+    # being killed, and uet-pair-up kills them. Everything built above
+    # comes back zero-length after the next boot unless this runs.
+    ssh -p $P $S edavis@localhost 'sync' 2>/dev/null
+    echo "=== guest $i: done ==="
+) 2>&1 | grep -v '^Warning: Permanently' | sed "s/^/[g$i] /" &
+done
+wait
+
+rc=0
+for i in $GUESTS; do
+    grc=$(cat /tmp/uet-refresh-rc-$i 2>/dev/null || echo 1)
+    [ "$grc" = "0" ] || { echo "guest $i refresh failed (rc=$grc)" >&2; rc=1; }
+done
+
+if [ $rc -ne 0 ]; then
+    echo "=== REFRESH FAILED ===" >&2
+    exit 1
+fi
+echo "=== all guests refreshed ==="

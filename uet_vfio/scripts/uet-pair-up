@@ -1,0 +1,188 @@
+#!/bin/bash
+#
+# uet-pair-up — bring up the two-guest topology from scratch.
+#
+# Two device models, one per network namespace, on opposite ends of a veth
+# pair; a QEMU guest per model. Everything is torn down first, so this is
+# safe to run against a live topology and is the only sanctioned way to pick
+# up a rebuilt device model: the vfio-user socket dies with the model, and a
+# guest whose device vanished cannot be recovered without a reboot.
+#
+set -u
+
+# Bringing the topology down under a running battery guarantees confusing
+# failures, so refuse rather than race it.
+#
+# Asked of the lock the battery holds, not of the process table: `pgrep -f
+# uet-guest-tests` matches any command line containing that string, which
+# includes anything waiting for a battery to finish - and a guard that
+# fires on a watcher rather than the thing being watched is worse than no
+# guard, because it refuses for a reason that is not true.
+if command -v flock >/dev/null 2>&1 && [ -e /tmp/uet-guest-tests.lock ]; then
+    if ! flock -n /tmp/uet-guest-tests.lock true 2>/dev/null; then
+        echo "uet-pair-up: a test battery holds the lock; stop it first" >&2
+        exit 2
+    fi
+fi
+
+RP=$HOME/sync/uec/uet-ref-prov.fork/wt_pds
+# UET_DEV_TRACE=1 in the environment turns on the models' object trace
+TRACE=${UET_DEV_TRACE:-}
+# The transport's retry budget, passed through so a test can widen it.
+#
+# The default is 5 retries 5 ms apart, so an unanswered transfer fails
+# about 25 ms after it starts - normally before the application has even
+# got round to tearing its queue pair down. That is fine in production and
+# awkward for testing, because it makes the teardown paths that deal with
+# packets still in flight almost impossible to reach: raising the budget is
+# the only practical way to hold a transfer open long enough to destroy a
+# queue pair underneath it.
+RETRIES=${UET_PDS_MAX_TX_RETRIES:-}
+TXTMO=${UET_PDS_TX_TIMEOUT:-}
+LFI=$HOME/libfabric-1.20.1/src/.libs
+
+# UET_KERNEL=<kernel tree> boots the guests on that tree's freshly built
+# image rather than the one installed in the guest, which is how a kernel
+# patch is tested without installing anything: QEMU is handed the bzImage
+# directly and the guest's own boot loader never runs.
+#
+# There is no initramfs, so the tree must carry what it takes to reach the
+# root filesystem built in rather than as modules - virtio_blk, virtio_pci
+# and ext4. The same applies to anything a test needs to load before
+# /lib/modules is reachable, which in the guests means the RDMA stack.
+KDIR=${UET_KERNEL:-}
+KOPTS=()
+if [ -n "$KDIR" ]; then
+    BZ=$KDIR/arch/x86/boot/bzImage
+    [ -f "$BZ" ] || { echo "uet-pair-up: no bzImage at $BZ" >&2; exit 1; }
+    KOPTS=(-kernel "$BZ" -append "root=/dev/vda1 ro console=ttyS0")
+    echo "=== kernel: $BZ ($(date -r "$BZ" "+%b %e %H:%M")) ==="
+fi
+
+# Our guests are the QEMUs attached to the two device models' sockets.
+# Match on that rather than on the binary name: other VMs on this host are
+# not ours to stop.
+QEMU_PAT='[q]emu-system-x86_64.*/tmp/uet-dev[01]\.sock'
+
+echo "=== stopping ==="
+# The bracket in '[q]emu-system-x86_64' keeps the pattern from matching the
+# pkill command line that carries it. Without it pkill kills its own sudo
+# wrapper, and anything reading this script's output over ssh sees the
+# session end mid-run while the script carries on here.
+#
+# Ask the guests to shut down first. Killing QEMU discards anything they
+# have not flushed, and a build done minutes earlier is exactly that: the
+# binaries come back zero-length and the failure looks like a broken
+# toolchain rather than a lost write.
+S="-n -o ConnectTimeout=5 -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
+for i in 0 1; do
+    ssh -p 222$i $S edavis@localhost 'sync; sudo systemctl poweroff' >/dev/null 2>&1 &
+done
+wait
+for t in $(seq 1 15); do
+    pgrep -f "$QEMU_PAT" >/dev/null || break
+    sleep 1
+done
+sudo pkill -f "$QEMU_PAT" 2>/dev/null
+sudo pkill -f '[u]et_dev /tmp' 2>/dev/null
+sleep 3
+# the device model ignores SIGTERM while in its progress loop
+sudo pkill -9 -f '[u]et_dev /tmp' 2>/dev/null
+sudo pkill -9 -f "$QEMU_PAT" 2>/dev/null
+sleep 1
+sudo rm -f /tmp/uet-dev0.sock /tmp/uet-dev1.sock
+
+echo "=== namespaces and neighbours ==="
+sudo ~/.bin/uet-netns-down >/dev/null 2>&1
+sudo ~/.bin/uet-netns-up --device || exit 1
+m0=$(sudo ip -n uet0 link show veth0 | awk '/link\/ether/{print $2}')
+m1=$(sudo ip -n uet1 link show veth1 | awk '/link\/ether/{print $2}')
+sudo ip -n uet1 neigh replace 10.99.0.1 lladdr $m0 dev veth1 nud permanent
+sudo ip -n uet0 neigh replace 10.99.0.2 lladdr $m1 dev veth0 nud permanent
+# An address on the segment that nothing answers to, for tests that want a
+# transfer to fail. wiretest uses it: a failed transfer leaves the packet
+# delivery context to that peer in error, so it must not be a peer any
+# other test needs.
+sudo ip -n uet0 neigh replace 10.99.0.3 lladdr $m1 dev veth0 nud permanent
+echo "veth0 $m0 <-> veth1 $m1"
+
+echo "=== building the device model ==="
+# Build it here rather than trusting whoever last edited it to have done so.
+#
+# `make` alone does not build uet_dev: the default target is the libraries
+# and ./uet, and the model is behind `make dev`. So a change to
+# uet_dev_core.c can be edited, built with plain make, tested, and reported
+# as verified while the model on disk is weeks old and contains none of it.
+# That happened - three changes rode a full battery and matrix green
+# without ever being in the binary, and it only came to light when an ABI
+# bump made the driver refuse the stale model. Nothing about the failure
+# pointed at the build.
+cd $RP || exit 1
+if ! make dev -j8 > /tmp/uet-dev-build.log 2>&1; then
+    echo "FAIL: make dev"; tail -20 /tmp/uet-dev-build.log; exit 1
+fi
+echo "model: $(ls -la uet_dev | awk '{print $6, $7, $8}'), library: $(ls -la libuet_verbs.so | awk '{print $6, $7, $8}')"
+
+echo "=== device models ==="
+
+for i in 0 1; do
+    v=veth$i; ip=10.99.0.$((i+1))
+    sudo ip netns exec uet$i env LD_LIBRARY_PATH="$LFI:." \
+        UET_NIC_SHIM=rawsock UET_PDS=pds UET_IFNAME=$v UET_LOCAL_IP=$ip \
+        ${TRACE:+UET_DEV_TRACE=$TRACE} \
+        ${RETRIES:+UET_PDS_MAX_TX_RETRIES=$RETRIES} \
+        ${TXTMO:+UET_PDS_TX_TIMEOUT=$TXTMO} \
+        nohup ./uet_dev /tmp/uet-dev$i.sock >/tmp/uet_dev$i.log 2>&1 &
+done
+# the socket appears when the model is ready to be dialled; ss(8) as an
+# unprivileged user does not see a root-owned listener, so wait on the file
+for t in $(seq 1 30); do
+    [ -S /tmp/uet-dev0.sock ] && [ -S /tmp/uet-dev1.sock ] && break
+    sleep 1
+done
+for i in 0 1; do
+    [ -S /tmp/uet-dev$i.sock ] || { echo "FAIL: model $i never listened"; tail -20 /tmp/uet_dev$i.log; exit 1; }
+done
+echo "both models listening"
+
+echo "=== guests ==="
+cd ~/uet-vfio/vm || exit 1
+for i in 0 1; do
+    sudo nohup qemu-system-x86_64 -enable-kvm -m 4G -smp 4 -nographic \
+      -object memory-backend-memfd,id=mem$i,size=4G,share=on \
+      -machine memory-backend=mem$i \
+      ${KOPTS[@]+"${KOPTS[@]}"} \
+      -drive file=g$i.qcow2,if=virtio \
+      -drive file=seed$i.iso,if=virtio,format=raw,readonly=on \
+      -netdev user,id=n$i,hostfwd=tcp::222$i-:22 \
+      -device virtio-net-pci,netdev=n$i \
+      -device "{\"driver\":\"vfio-user-pci\",\"socket\":{\"path\":\"/tmp/uet-dev$i.sock\",\"type\":\"unix\"}}" \
+      >/tmp/qemu$i.log 2>&1 &
+done
+
+echo "=== waiting for ssh ==="
+S="-o ConnectTimeout=5 -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
+for i in 0 1; do
+    for t in $(seq 1 60); do
+        ssh -p 222$i $S edavis@localhost true 2>/dev/null && break
+        sleep 3
+    done
+done
+
+echo "=== drivers ==="
+# No modprobe: ib_core and ib_uverbs are built into the kernel the guests
+# run, so there is nothing to load and modprobe fails outright. The write to
+# drivers_probe re-runs the PCI match - the function was enumerated at boot
+# with no driver to claim it, and insmod does not re-run the match.
+for i in 0 1; do
+    ssh -p 222$i $S edavis@localhost "
+        sudo insmod ~/kmod/uet_ref.ko 2>/dev/null
+        echo 0000:00:06.0 | sudo tee /sys/bus/pci/drivers_probe >/dev/null
+        sleep 1
+        ND=\$(ls /sys/class/net | grep -vE '^lo\$|^ens3\$|^enp0s2\$' | head -1)
+        sudo ip addr add 10.99.0.$((i+1))/24 dev \$ND 2>/dev/null
+        sudo ip link set \$ND up
+        echo \"guest $i: \$(ls /sys/class/infiniband 2>/dev/null) on \$ND\"
+    " 2>&1 | grep -v '^Warning: Permanently'
+done
+echo "=== up ==="

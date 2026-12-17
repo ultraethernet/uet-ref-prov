@@ -561,6 +561,10 @@ struct uet_dev_ring_desc {
 	 */
 #define UET_DEV_WR_F_IMM64		(1u << 1)
 #define UET_DEV_WR_F_AH			(1u << 2) /* addr_index is an AH handle */
+	/* The peer's QP number is remote_qpn rather than the one the AH was
+	 * created with: a plain AH names only the network address.
+	 */
+#define UET_DEV_WR_F_QPN		(1u << 3)
 
 /* A segment names a key, not a region handle. The device resolves it
  * against its own region table, so an invalid key becomes a completion
@@ -587,7 +591,7 @@ struct uet_dev_wqe {
 	      * Zero means the one the queue pair was created with.
 	      */
 	uint32_t jkey;
-	uint32_t rsvd0;
+	uint32_t remote_qpn;	/* with UET_DEV_WR_F_QPN */
 	uint64_t imm;
 	uint64_t remote_addr;
 	uint64_t remote_key;

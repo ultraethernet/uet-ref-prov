@@ -1,0 +1,44 @@
+#!/bin/bash
+#
+# uet-check-kmod — run the kernel's own checkpatch over the driver.
+#
+# Runs on idaho. Takes no arguments.
+#
+#     uet-check-kmod
+#
+# checkpatch comes from the kernel tree this driver is built against -
+# $UET_KERNELDIR, ~/rdma-next by default - and runs here. It used to run in
+# guest 0, because that is where the kernel headers were; the guests now run
+# a kernel built on this machine and carry no build tree at all, so there is
+# nothing to run there.
+#
+# Why bother, given the module compiles without warnings: checkpatch is
+# what the kernel list runs, and the things it objects to - a statement
+# sharing a line with its case label, a memory barrier with no comment
+# explaining what it orders - are review comments waiting to happen. They
+# cost nothing to fix now and a round trip to fix later.
+#
+# One known false positive is expected and is annotated in the source:
+# COMPLEX_MACRO on the X-macro list in uet_ref_stats.c. checkpatch flags
+# any such list, because parenthesising one - which is what it asks for -
+# makes every expansion a syntax error.
+set -u
+
+RP=$HOME/sync/uec/uet-ref-prov.fork/wt_pds
+KDIR=${UET_KERNELDIR:-$HOME/rdma-next}
+K=$KDIR/scripts/checkpatch.pl
+
+if [ ! -f "$K" ]; then
+    echo "uet-check-kmod: no checkpatch at $K (set UET_KERNELDIR)" >&2
+    exit 2
+fi
+
+# A copy, because checkpatch is run over the sources alone: the build
+# artefacts beside them in a working tree are not ours to answer for.
+TMP=$(mktemp -d /tmp/uet-checkpatch.XXXXXX) || exit 1
+trap 'rm -rf "$TMP"' EXIT
+cp "$RP"/uet_vfio/kmod/*.c "$RP"/uet_vfio/kmod/*.h "$TMP"/ || exit 1
+
+cd "$TMP" || exit 1
+"$K" --no-tree --terse --show-types -f *.c *.h 2>&1 |
+    grep -vE "^total: 0 errors, 0 warnings"
