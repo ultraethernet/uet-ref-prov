@@ -273,6 +273,17 @@ void uet_dev_destroy(struct uet_dev *dev)
 	free(dev->jkeys);
 	dev->jkeys = NULL;
 
+	if (dev->ahs != NULL) {
+		for (i = 0; i < UET_DEV_MAX_AHS; i++) {
+			struct uet_dev_ah_qpn *q;
+
+			while ((q = dev->ahs[i].qpns) != NULL) {
+				dev->ahs[i].qpns = q->next;
+				free(q);
+			}
+		}
+	}
+
 	free(dev->ahs);
 	dev->ahs = NULL;
 

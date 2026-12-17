@@ -166,6 +166,14 @@ struct uet_dev_qp {
 };
 
 /* address handle representing one peer destination address */
+/* the address of an AH used with a QP number given per work request */
+struct uet_dev_ah_qpn {
+	struct uet_dev_ah_qpn *next;
+	uint32_t qpn;
+	uet_addr_handle_t av;
+	struct uet_addr ua;	/* kept by uet_av_insert(), as in uet_dev_ah */
+};
+
 struct uet_dev_ah {
 	bool used;
 	uint32_t pd;
@@ -175,6 +183,10 @@ struct uet_dev_ah {
 	      * copying, so this has to live as long as the entry does.
 	      */
 	struct uet_addr ua;
+	     /* One address per QP number a work request has named with this
+	      * AH and UET_DEV_WR_F_QPN, built on first use.
+	      */
+	struct uet_dev_ah_qpn *qpns;
 };
 
 /* the device state */

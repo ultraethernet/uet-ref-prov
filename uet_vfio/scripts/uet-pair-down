@@ -1,0 +1,95 @@
+#!/bin/bash
+#
+# uet-pair-down — bring the two-guest topology down cleanly.
+#
+# The inverse of uet-pair-up, in the order that matters: guests first, then
+# the models. QEMU holds the vfio-user socket, so killing a model out from
+# under a running guest leaves that guest with a device that has vanished,
+# and a guest in that state cannot be recovered without a reboot.
+#
+# Guests are asked to poweroff rather than killed. The qcow2 overlays are
+# disposable, but a guest killed mid-write needs ext4 recovery on the next
+# boot, which turns a clean bring-up into a minute of fsck output that
+# looks like a problem with the device model.
+#
+# Namespaces are left alone. They do not survive a reboot, and when the
+# topology is coming back uet-pair-up tears them down itself. Pass --netns
+# to remove them anyway, for the case where this is a teardown rather than
+# a restart.
+#
+#   usage: uet-pair-down [--netns]
+#
+set -u
+
+NETNS=0
+[ "${1:-}" = "--netns" ] && NETNS=1
+
+S="-n -o ConnectTimeout=8 -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
+
+# How long to let a guest shut itself down before taking it out. Ubuntu
+# with no services to speak of goes in about five seconds; the rest is
+# slack for a guest that was mid-test when this ran.
+GRACE=${UET_PAIR_DOWN_GRACE:-30}
+
+echo "=== guests ==="
+for i in 0 1; do
+    if ssh -p 222$i $S edavis@localhost true 2>/dev/null; then
+        ssh -p 222$i $S edavis@localhost 'sudo poweroff' 2>/dev/null
+        echo "guest $i: poweroff sent"
+    else
+        echo "guest $i: not responding, nothing to ask"
+    fi
+done
+
+# Our guests are the QEMUs attached to the two device models' sockets.
+# Match on that rather than on the binary name: other VMs on this host are
+# not ours to stop.
+QEMU_PAT='[q]emu-system-x86_64.*/tmp/uet-dev[01]\.sock'
+
+# Wait for QEMU to exit on its own, which is the only evidence that the
+# guest actually finished shutting down. The bracket in the pattern keeps
+# pgrep from matching this script's own command line - without it the
+# count never reaches zero and the wait always times out.
+waited=0
+while [ "$(pgrep -cf "$QEMU_PAT")" != "0" ] && [ $waited -lt $GRACE ]; do
+    sleep 2
+    waited=$((waited + 2))
+done
+
+if [ "$(pgrep -cf "$QEMU_PAT")" != "0" ]; then
+    echo "qemu still running after ${GRACE}s, killing" >&2
+    sudo pkill -f "$QEMU_PAT" 2>/dev/null
+    sleep 3
+fi
+
+# Only now are the models safe to stop: nothing is attached to their
+# sockets.
+echo "=== models ==="
+if [ "$(pgrep -cf '[u]et_dev')" != "0" ]; then
+    sudo pkill -f uet_dev 2>/dev/null
+    sleep 2
+fi
+rm -f /tmp/uet-dev0.sock /tmp/uet-dev1.sock
+
+if [ $NETNS -eq 1 ]; then
+    echo "=== namespaces ==="
+    sudo "$(dirname "$0")/uet-netns-down"
+fi
+
+# Report what is left rather than claiming success, the same way
+# uet-netns-down does. A surviving model means its socket is still there
+# for the next QEMU to connect to, which presents as a guest talking to a
+# device model from the previous run.
+left=""
+[ "$(pgrep -cf "$QEMU_PAT")" != "0" ] && left="qemu"
+[ "$(pgrep -cf '[u]et_dev')" != "0" ] && left="${left:+$left, }uet_dev"
+for s in /tmp/uet-dev0.sock /tmp/uet-dev1.sock; do
+    [ -e "$s" ] && left="${left:+$left, }$(basename "$s")"
+done
+
+if [ -n "$left" ]; then
+    echo "uet-pair-down: still present: $left" >&2
+    exit 1
+fi
+
+echo "down"

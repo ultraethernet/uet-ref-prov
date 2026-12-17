@@ -38,6 +38,9 @@ uint32_t uet_dev_jkey_destroy(struct uet_dev *dev, uint64_t handle);
 /* address handles */
 struct uet_dev_ah *uet_dev_ah_get(struct uet_dev *dev, uint64_t handle);
 uet_addr_handle_t uet_dev_ah_av(struct uet_dev *dev, struct uet_dev_ah *ah);
+uet_addr_handle_t uet_dev_ah_qpn_av(struct uet_dev *dev, struct uet_dev_ah *ah,
+				    uint32_t qpn);
+void uet_dev_ah_release(struct uet_dev_ah *ah);
 uint32_t uet_dev_ah_create(struct uet_dev *dev, uint32_t pd,
 			   struct uet_dev_admin_addr *addr,
 			   uint32_t *out_handle);

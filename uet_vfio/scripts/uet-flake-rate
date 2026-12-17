@@ -1,0 +1,72 @@
+#!/bin/bash
+#
+# How often does the shared-completion-queue cell fail, and what does the
+# device look like when it does?
+#
+# It failed once in a full battery and passed the next on identical code,
+# so the question is a rate rather than a yes/no. This reproduces the
+# battery's ordering into that cell - two abandoned transfers, a two-guest
+# transfer, then the shared queue. The ordering matters: the cell passes in
+# isolation every time, and only fails with wiretest ahead of it, which is
+# why it went unreproduced for so long.
+#
+# A rate on its own cannot tell a fix from a lucky run at these sample
+# sizes, so a failure also dumps the live object counts and the tail of
+# both device logs. That is the part that might actually explain it.
+#
+# Context and findings: PDS_FLAKE_INVESTIGATION.md
+#
+# usage: uet-flake-rate <iterations> [label]
+set -u
+N=${1:-14}
+LABEL=${2:-baseline}
+S="-n -o ConnectTimeout=5 -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
+# The provider is not installed anywhere libibverbs looks, so it is
+# preloaded. Its constructor registers it, and libibverbs consults
+# registered drivers before it goes hunting for .driver files.
+L='LD_LIBRARY_PATH=$HOME/rdma/build/lib LD_PRELOAD=$HOME/uet_vfio/provider/libuet_ref.so'
+
+g0() { ssh -p 2220 $S edavis@localhost "$1" 2>/dev/null; }
+g1() { ssh -p 2221 $S edavis@localhost "$1" 2>/dev/null; }
+
+counts() {
+    g0 'H=/sys/class/infiniband/uet_ref0/hw_counters; printf "jobs=%s jkeys=%s mrs=%s qps=%s cqs=%s closing=%s overruns=%s dbrej=%s" $(cat $H/jobs_live) $(cat $H/jkeys_live) $(cat $H/mrs_live) $(cat $H/qps_live) $(cat $H/cqs_live) $(cat $H/qps_closing) $(cat $H/cq_overruns) $(cat $H/db_rejected)'
+}
+
+echo "=== $LABEL, $N iterations ==="
+pass=0; fail=0
+for i in $(seq 1 "$N"); do
+    m0=$(wc -l < /tmp/uet_dev0.log); m1=$(wc -l < /tmp/uet_dev1.log)
+
+    g0 "sudo env $L timeout 40 ~/wiretest" >/dev/null 2>&1
+    g0 "sudo env $L timeout 40 ~/wiretest" >/dev/null 2>&1
+
+    g1 "sudo env $L timeout 90 ~/pairtest recv 10.99.0.1 >/dev/null 2>&1" &
+    p=$!; sleep 4
+    g0 "sudo env $L timeout 90 ~/pairtest send 10.99.0.2" >/dev/null 2>&1
+    wait $p
+
+    g1 "sudo env $L timeout 120 ~/sharedcqtest recv 10.99.0.1 > /tmp/o 2>&1; echo rc=\$? >> /tmp/o" &
+    p=$!; sleep 4
+    snd=$(g0 "sudo env $L timeout 120 ~/sharedcqtest send 10.99.0.2" 2>&1 | grep -E "PASS|FAIL" | head -1)
+    wait $p
+    rcv=$(g1 '/bin/cat /tmp/o' | grep -E "PASS|FAIL" | head -1)
+
+    if [ "${snd#PASS}" != "$snd" ] && [ "${rcv#PASS}" != "$rcv" ]; then
+        pass=$((pass+1)); echo "iteration $i: pass"
+    else
+        fail=$((fail+1))
+        echo "iteration $i: FAIL  sender[$snd] receiver[$rcv]"
+        echo "    counts: $(counts)"
+        echo "    --- sender device log ---"
+        tail -n +$((m0+1)) /tmp/uet_dev0.log | sed 's/\x1b\[[0-9;]*m//g' \
+            | grep -viE "dest MAC mismatch|invalid Rx packet" | tail -25 | sed 's/^/    /'
+        echo "    --- receiver device log ---"
+        tail -n +$((m1+1)) /tmp/uet_dev1.log | sed 's/\x1b\[[0-9;]*m//g' \
+            | grep -viE "dest MAC mismatch|invalid Rx packet" | tail -25 | sed 's/^/    /'
+    fi
+    sleep 3
+done
+
+echo "RATE[$LABEL]: $fail failed of $((pass+fail))"
+echo DONE

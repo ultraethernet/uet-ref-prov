@@ -570,40 +570,22 @@ static struct ibv_ah *uet_ref_create_ah_ex(struct ibv_pd *ibpd,
 					   struct ibv_ah_attr_ex *attr)
 {
 	struct uet_ref_ib_create_ah_resp resp = {};
-	struct ib_uverbs_ah_attr_ex uah = {};
 	struct uet_ref_ah *ah;
-	struct ib_uverbs_attr *handle;
+	int ret;
 
 	DECLARE_COMMAND_BUFFER(cmd, UVERBS_OBJECT_AH,
-			       UVERBS_METHOD_AH_EX_CREATE, 4);
+			       UVERBS_METHOD_AH_CREATE, 1);
 
 	ah = calloc(1, sizeof(*ah));
 	if (!ah)
 		return NULL;
 
-	memcpy(uah.ah_attr.grh.dgid, attr->ah_attr.grh.dgid.raw,
-	       sizeof(uah.ah_attr.grh.dgid));
-	uah.ah_attr.grh.flow_label = attr->ah_attr.grh.flow_label;
-	uah.ah_attr.grh.sgid_index = attr->ah_attr.grh.sgid_index;
-	uah.ah_attr.grh.hop_limit = attr->ah_attr.grh.hop_limit;
-	uah.ah_attr.grh.traffic_class = attr->ah_attr.grh.traffic_class;
-	uah.ah_attr.dlid = attr->ah_attr.dlid;
-	uah.ah_attr.sl = attr->ah_attr.sl;
-	uah.ah_attr.src_path_bits = attr->ah_attr.src_path_bits;
-	uah.ah_attr.static_rate = attr->ah_attr.static_rate;
-	uah.ah_attr.is_global = attr->ah_attr.is_global;
-	uah.ah_attr.port_num = attr->ah_attr.port_num;
-	uah.remote_qpn = attr->remote_qpn;
-
-	handle = fill_attr_out_obj(cmd, UVERBS_ATTR_CREATE_AH_EX_HANDLE);
-
-	fill_attr_in_obj(cmd, UVERBS_ATTR_CREATE_AH_EX_PD_HANDLE, ibpd->handle);
-	fill_attr_in(cmd, UVERBS_ATTR_CREATE_AH_EX_AH_ATTR_EX, &uah,
-		     sizeof(uah));
 	fill_attr_out_ptr(cmd, UVERBS_ATTR_UHW_OUT, &resp);
 
-	if (execute_ioctl(ibpd->context, cmd)) {
+	ret = ibv_cmd_create_ah_ex(ibpd, &ah->ah_ex, attr, cmd);
+	if (ret) {
 		free(ah);
+		errno = ret;
 		return NULL;
 	}
 
@@ -612,12 +594,36 @@ static struct ibv_ah *uet_ref_create_ah_ex(struct ibv_pd *ibpd,
 	 * is what the device calls it, and is the only one a work request
 	 * may carry.
 	 */
-	ah->ah_ex.ah_base.handle = read_attr_obj(UVERBS_ATTR_CREATE_AH_EX_HANDLE,
-						 handle);
 	ah->handle = resp.ah_handle;
-	ah->ah_ex.remote_qpn = attr->remote_qpn;
-	ah->ah_ex.ah_base.context = ibpd->context;
-	ah->ah_ex.ah_base.pd = ibpd;
+
+	return &ah->ah_ex.ah_base;
+}
+
+/* A plain handle names only the network address, as for UD. A work request
+ * using it carries the peer's QP number, so one handle serves every QP of a
+ * peer.
+ */
+static struct ibv_ah *uet_ref_create_ah(struct ibv_pd *ibpd,
+					struct ibv_ah_attr *attr)
+{
+	struct uet_ref_create_ah_resp resp = {};
+	struct uet_ref_ah *ah;
+	int ret;
+
+	ah = calloc(1, sizeof(*ah));
+	if (!ah)
+		return NULL;
+
+	ret = ibv_cmd_create_ah(ibpd, &ah->ah_ex.ah_base, attr, &resp.ibv_resp,
+				sizeof(resp));
+	if (ret) {
+		free(ah);
+		errno = ret;
+		return NULL;
+	}
+
+	ah->handle = resp.uet.ah_handle;
+	ah->plain = true;
 
 	return &ah->ah_ex.ah_base;
 }
@@ -743,11 +749,18 @@ static int uet_ref_fill_wqe(struct uet_ref_hw_wqe *w,
 	w->num_sge = wr->num_sge;
 
 	if (wr->wr.ru.ah) {
-		/* This is an ibv_ah_ex, not an ibv_ah. The UET member of the
-		 * work request carries the extended form.
+		/* ah and ah_ex share the slot. Which one the caller set is
+		 * known from how the handle was created, and a plain one
+		 * takes the QP number from the request.
 		 */
-		w->addr_index = to_uet_ref_ah(&wr->wr.ru.ah->ah_base)->handle;
+		struct uet_ref_ah *ah = to_uet_ref_ah(wr->wr.ru.ah);
+
+		w->addr_index = ah->handle;
 		w->flags |= UET_REF_HW_WR_AH;
+		if (ah->plain) {
+			w->remote_qpn = wr->wr.ru.remote_qpn;
+			w->flags |= UET_REF_HW_WR_QPN;
+		}
 	} else {
 		w->addr_index = wr->wr.ru.addr_idx;
 	}
@@ -1101,6 +1114,8 @@ static void uet_ref_wr_set_ru_addr(struct ibv_qp_ex *ibqpx,
 	if (!qp->cur)
 		return;
 
+	qp->cur->flags &= ~UET_REF_HW_WR_QPN;
+
 	if (ah) {
 		qp->cur->addr_index = to_uet_ref_ah(&ah->ah_base)->handle;
 		qp->cur->flags |= UET_REF_HW_WR_AH;
@@ -1108,6 +1123,21 @@ static void uet_ref_wr_set_ru_addr(struct ibv_qp_ex *ibqpx,
 		qp->cur->addr_index = idx;
 		qp->cur->flags &= ~UET_REF_HW_WR_AH;
 	}
+}
+
+/* Name the peer as a plain address handle and its QP number, as for UD */
+static void uet_ref_wr_set_ru_ah(struct ibv_qp_ex *ibqpx,
+				 struct ibv_ah *ibah,
+				 uint32_t remote_qpn)
+{
+	struct uet_ref_qp *qp = to_uet_ref_qp(&ibqpx->qp_base);
+
+	if (!qp->cur)
+		return;
+
+	qp->cur->addr_index = to_uet_ref_ah(ibah)->handle;
+	qp->cur->remote_qpn = remote_qpn;
+	qp->cur->flags |= (UET_REF_HW_WR_AH | UET_REF_HW_WR_QPN);
 }
 
 static void uet_ref_wr_set_job_key(struct ibv_qp_ex *ibqpx,
@@ -1252,6 +1282,7 @@ static void uet_ref_fill_qp_ex(struct uet_ref_qp *qp)
 	x->wr_rdma_write64_imm = uet_ref_wr_rdma_write64_imm;
 	x->wr_rdma_write64_imm64 = uet_ref_wr_rdma_write64_imm64;
 	x->wr_set_ru_addr = uet_ref_wr_set_ru_addr;
+	x->wr_set_ru_ah = uet_ref_wr_set_ru_ah;
 	x->wr_set_job_key = uet_ref_wr_set_job_key;
 	x->wr_set_sge = uet_ref_wr_set_sge;
 	x->wr_set_sge64 = uet_ref_wr_set_sge64;
@@ -1797,6 +1828,7 @@ static const struct verbs_context_ops uet_ref_ctx_ops = {
 	.reg_mr = uet_ref_reg_mr,
 	.reg_mr_ex = uet_ref_reg_mr_ex,
 	.dereg_mr = uet_ref_dereg_mr,
+	.create_ah = uet_ref_create_ah,
 	.create_ah_ex = uet_ref_create_ah_ex,
 	.destroy_ah = uet_ref_destroy_ah,
 	.create_cq = uet_ref_create_cq,
@@ -1842,7 +1874,7 @@ static struct verbs_context *uet_ref_alloc_context(struct ibv_device *ibdev,
 		struct uet_ref_get_context_resp resp = {};
 
 		if (ibv_cmd_get_context(&ctx->vctx, NULL, 0, NULL,
-					&resp.ibv_resp, sizeof(resp))) {
+					&resp.ibv_resp, sizeof(resp), 0)) {
 			verbs_err(&ctx->vctx, "get_context failed: %s\n",
 				  strerror(errno));
 			goto err;

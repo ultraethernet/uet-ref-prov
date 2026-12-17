@@ -1,0 +1,20 @@
+#!/bin/bash
+# uet-guest-driver — (re)load uet_ref in both guests and address the netdev.
+#
+# Nothing is modprobed: ib_core and ib_uverbs are built into the kernel the
+# guests run. The write to drivers_probe re-runs the PCI match, which insmod
+# does not do on its own.
+set -u
+S="-n -o ConnectTimeout=5 -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
+for i in 0 1; do
+    ssh -p 222$i $S edavis@localhost "
+        sudo rmmod uet_ref 2>/dev/null
+        sudo insmod ~/kmod/uet_ref.ko || exit 1
+        echo 0000:00:06.0 | sudo tee /sys/bus/pci/drivers_probe >/dev/null
+        sleep 1
+        ND=\$(ls /sys/class/net | grep -vE '^lo\$|^ens3\$|^enp0s2\$' | head -1)
+        sudo ip addr add 10.99.0.$((i+1))/24 dev \$ND 2>/dev/null
+        sudo ip link set \$ND up
+        echo \"guest $i: \$(ls /sys/class/infiniband) on \$ND \$(ip -4 -o addr show \$ND | awk '{print \$4}')\"
+    " 2>&1 | grep -v '^Warning: Permanently'
+done

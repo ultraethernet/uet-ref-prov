@@ -690,8 +690,15 @@ static void uet_dev_sq_run(struct uet_dev *dev,
 			continue;
 		}
 
-		av = (ah) ? uet_dev_ah_av(dev, ah)
-			  : uet_dev_addr_av(dev, aslot);
+		/* A plain AH names only the network address, and the QP
+		 * number comes with the work request.
+		 */
+		if ((ah != NULL) && (wqe.flags & UET_DEV_WR_F_QPN))
+			av = uet_dev_ah_qpn_av(dev, ah, wqe.remote_qpn);
+		else if (ah != NULL)
+			av = uet_dev_ah_av(dev, ah);
+		else
+			av = uet_dev_addr_av(dev, aslot);
 		if (av == NULL) {
 			if (work->signaled) {
 				uet_dev_cq_post(dev,

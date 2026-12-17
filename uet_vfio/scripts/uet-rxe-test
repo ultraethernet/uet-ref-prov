@@ -1,0 +1,140 @@
+#!/bin/bash
+#
+# uet-rxe-test — exercise the soft-RoCE driver in a guest.
+#
+#   usage: uet-rxe-test [0|1]        (default 0)
+#
+# This is not a test of anything UET. It is here because the ib_core changes
+# this tree carries are core changes: they touch the GID cache, address
+# handle creation, memory registration and queue pair modify for every
+# driver, not only uet_ref. rxe is the cheapest way to find out whether a
+# second driver still works, since it is software and needs no hardware.
+#
+# rxe matters more than it looks. It is a RoCE provider, so its GID table is
+# built from a netdev - the same path a UET port uses, and the one the core
+# patches rework. A change that breaks GIDs for RoCE breaks rxe here long
+# before it reaches anyone's hardware.
+#
+# The guest must be running the kernel under test. uet-pair-up UET_KERNEL=...
+# boots one directly, which is the point of that option.
+set -u
+
+G=${1:-0}
+case "$G" in 0|1) ;; *) echo "usage: uet-rxe-test [0|1]" >&2; exit 2;; esac
+
+# LogLevel=ERROR is not cosmetic: throwing the known-hosts file away makes
+# ssh warn on every connection, and that warning lands on stdout of any
+# $(...) below, where it is read as a value.
+S="-n -o ConnectTimeout=5 -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
+P=222$G
+# the guest builds rdma-core into its home rather than installing it
+L='LD_LIBRARY_PATH=$HOME/rdma/build/lib'
+B='$HOME/rdma/build/bin'
+# rxe rides the guest's ordinary virtio NIC. ens6 belongs to uet_ref and
+# must be left alone: the two drivers are meant to coexist on one guest,
+# and borrowing each other's netdev would not prove that.
+NIC=${UET_RXE_NIC:-ens3}
+DEV=rxe0
+
+pass=0; fail=0
+
+g() { ssh -p $P $S edavis@localhost "$1" 2>&1; }
+
+check() {
+    local name=$1; shift
+    if "$@" >/tmp/rxe-out.$$ 2>&1; then
+        echo "  PASS  $name"; pass=$((pass + 1))
+    else
+        echo "  FAIL  $name"; sed 's/^/        /' /tmp/rxe-out.$$ | tail -12
+        fail=$((fail + 1))
+    fi
+    rm -f /tmp/rxe-out.$$
+}
+
+echo "=== guest $G: soft-RoCE over $NIC ==="
+
+ssh -p $P $S edavis@localhost true 2>/dev/null || {
+    echo "FAIL: guest $G is not up (uet-pair-up first)"; exit 1; }
+
+echo "kernel: $(g 'uname -r')"
+
+# A kernel with rxe built in has nothing to load; one with it modular does.
+# Either is fine, but neither is worth a failure on its own.
+g "sudo modprobe rdma_rxe 2>/dev/null; true" >/dev/null
+
+# Leave nothing behind from an earlier run, which would make the add below
+# fail for a reason that has nothing to do with this kernel.
+g "sudo rdma link delete $DEV 2>/dev/null; true" >/dev/null
+
+# The dmesg cursor: everything the run produces is read back from here, so a
+# warning left over from the boot is not blamed on rxe.
+MARK=$(g "dmesg | wc -l")
+
+rxe_add()   { g "sudo rdma link add $DEV type rxe netdev $NIC"; }
+rxe_up()    { g "$L $B/ibv_devinfo -d $DEV" | grep -q "PORT_ACTIVE"; }
+# The GID table is the reason this test exists: for a netdev-derived port it
+# is populated by the core, not the driver.
+rxe_gids()  { [ "$(g "ls /sys/class/infiniband/$DEV/ports/1/gids/ 2>/dev/null | wc -l")" -gt 0 ] &&
+              g "grep -L '0000:0000:0000:0000:0000:0000:0000:0000' /sys/class/infiniband/$DEV/ports/1/gids/* 2>/dev/null" | grep -q .; }
+
+# Pick a RoCE v2 GID rather than assuming index 1: the index depends on how
+# many addresses the netdev happens to carry.
+gid_index() {
+    g "for i in /sys/class/infiniband/$DEV/ports/1/gid_attrs/types/*; do
+           n=\${i##*/};
+           t=\$(cat \$i 2>/dev/null);
+           v=\$(cat /sys/class/infiniband/$DEV/ports/1/gids/\$n 2>/dev/null);
+           if [ \"\$t\" = 'RoCE v2' ] && [ \"\$v\" != '0000:0000:0000:0000:0000:0000:0000:0000' ]; then
+               echo \$n; break;
+           fi;
+       done"
+}
+
+# Both ends in the one guest. A loopback connection still goes the whole way
+# through the driver: queue pairs, a memory region each, an address handle
+# for the unconnected cases, and a completion apiece.
+pingpong() {
+    local prog=$1 gidx=$2
+    g "$L nohup $B/$prog -d $DEV -g $gidx -n 8 >/tmp/$prog.srv 2>&1 &
+       sleep 2
+       $L timeout 40 $B/$prog -d $DEV -g $gidx -n 8 127.0.0.1 >/tmp/$prog.cli 2>&1
+       rc=\$?
+       wait 2>/dev/null
+       if [ \$rc -ne 0 ]; then echo '--- client ---'; cat /tmp/$prog.cli; echo '--- server ---'; cat /tmp/$prog.srv; fi
+       exit \$rc"
+}
+
+check "rdma link add $DEV" rxe_add
+check "port active"        rxe_up
+check "gid table populated" rxe_gids
+
+GIDX=$(gid_index | tr -d ' \r')
+if [ -z "$GIDX" ]; then
+    echo "  FAIL  no RoCE v2 GID to test with"; fail=$((fail + 1)); GIDX=1
+else
+    echo "  (RoCE v2 GID index $GIDX)"
+fi
+
+# RC covers the connected path, UC the same without acknowledgements, UD the
+# unconnected one - and UD is the only one of the three that builds an
+# address handle, which is why it is worth its own cell here.
+check "rc_pingpong loopback"  pingpong ibv_rc_pingpong  "$GIDX"
+check "uc_pingpong loopback"  pingpong ibv_uc_pingpong  "$GIDX"
+check "ud_pingpong loopback"  pingpong ibv_ud_pingpong  "$GIDX"
+check "srq_pingpong loopback" pingpong ibv_srq_pingpong "$GIDX"
+
+# A core change can leave every transfer working and still be wrong - the
+# restrack QP number assertion is exactly that shape. Read the log rather
+# than trust the exit codes.
+noise() {
+    local out
+    out=$(g "dmesg | tail -n +$((MARK + 1)) | grep -E 'WARN|BUG:|Call Trace|general protection|NULL pointer'")
+    [ -z "$out" ] || { echo "$out"; return 1; }
+}
+check "no warnings in dmesg" noise
+
+check "rdma link delete $DEV" g "sudo rdma link delete $DEV"
+
+echo
+echo "TOTAL: $pass passed, $fail failed"
+[ "$fail" -eq 0 ]

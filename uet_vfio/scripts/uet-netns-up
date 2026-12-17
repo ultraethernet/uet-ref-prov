@@ -1,0 +1,54 @@
+#!/bin/bash
+# Bring up the uet0/uet1 veth namespaces.
+#
+#   uet-netns-up            numbered: 10.99.0.1 / 10.99.0.2 on the veths.
+#                           What standalone ./uet runs on idaho need.
+#
+#   uet-netns-up --device   unnumbered: the veths carry no IP.
+#                           For running the PCIe device model, where the
+#                           guest owns the network identity and assigns the
+#                           address on its own uet_ref netdev. Numbering the
+#                           host side too would put two responders behind one
+#                           address on one segment.
+set -e
+
+DEVICE_MODE=0
+[ "${1:-}" = "--device" ] && DEVICE_MODE=1
+
+# Start from nothing rather than from whatever is there.
+#
+# Creating the veth pair is unconditional below, so any leftover - a pair
+# in the host namespace from an interrupted run, a namespace that outlived
+# its processes - stops this with "RTNETLINK answers: File exists" and no
+# indication of which. Clear it first, and if it cannot be cleared say so
+# here instead of failing three lines later for a different-looking reason.
+if ! "$(dirname "$0")/uet-netns-down" >/dev/null 2>&1; then
+    echo "uet-netns-up: cannot clear the previous topology:" >&2
+    "$(dirname "$0")/uet-netns-down" >/dev/null || true
+    exit 1
+fi
+
+ip netns add uet0
+ip netns add uet1
+ip link add veth0 type veth peer name veth1
+ip link set veth0 netns uet0
+ip link set veth1 netns uet1
+
+if [ "$DEVICE_MODE" = "0" ]; then
+    ip -n uet0 addr add 10.99.0.1/24 dev veth0
+    ip -n uet1 addr add 10.99.0.2/24 dev veth1
+fi
+
+ip -n uet0 link set veth0 up
+ip -n uet1 link set veth1 up
+ip -n uet0 link set lo up
+ip -n uet1 link set lo up
+# the ref-prov computes its own checksums; offloads on veth can mangle them
+ip netns exec uet0 ethtool -K veth0 tx off rx off tso off gso off gro off || true
+ip netns exec uet1 ethtool -K veth1 tx off rx off tso off gso off gro off || true
+
+if [ "$DEVICE_MODE" = "1" ]; then
+    echo "uet0 <-> uet1 up, unnumbered (device mode)"
+else
+    echo "uet0 (10.99.0.1) <-> uet1 (10.99.0.2) up"
+fi

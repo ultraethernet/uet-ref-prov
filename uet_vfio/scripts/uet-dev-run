@@ -1,0 +1,44 @@
+#!/bin/bash
+#
+# uet-dev-run — launch a libvfio-user device server on a guaranteed-fresh socket.
+#
+#   usage: uet-dev-run [socket] [device-binary] [extra args...]
+#
+#   defaults:  socket         /tmp/vfio-user-g0.sock
+#              device-binary  libvfio-user's gpio-pci-idio-16 sample
+#
+# Why this exists: libvfio-user binds a UNIX socket and only unlinks it on a
+# clean vfu_destroy_ctx(). Ctrl-C the server, or let it crash, and the socket
+# file survives — so the next start dies with:
+#
+#     failed to initialize device emulation: Address already in use
+#
+# This wrapper clears the stale socket, but refuses to remove one that a live
+# process is still listening on, so starting g1 with g0's path can't silently
+# knock g0 off the air.
+#
+set -u
+
+DEFAULT_SOCK="/tmp/vfio-user-g0.sock"
+DEFAULT_BIN="$HOME/uet-vfio/src/libvfio-user/build/samples/gpio-pci-idio-16"
+
+SOCK="${1:-$DEFAULT_SOCK}"; [ $# -ge 1 ] && shift
+BIN="${1:-$DEFAULT_BIN}";   [ $# -ge 1 ] && shift
+
+if [ ! -x "$BIN" ]; then
+    echo "uet-dev-run: device binary not executable: $BIN" >&2
+    exit 1
+fi
+
+if [ -e "$SOCK" ]; then
+    if ss -lxH 2>/dev/null | grep -qF "$SOCK"; then
+        echo "uet-dev-run: $SOCK has a live listener — refusing to remove it." >&2
+        echo "uet-dev-run: stop that server first, or pass a different socket path." >&2
+        exit 1
+    fi
+    echo "uet-dev-run: clearing stale socket $SOCK"
+    rm -f "$SOCK"
+fi
+
+echo "uet-dev-run: exec $(basename "$BIN") -v $SOCK ${*:-}"
+exec "$BIN" -v "$SOCK" "$@"

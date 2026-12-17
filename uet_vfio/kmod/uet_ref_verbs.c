@@ -369,7 +369,8 @@ static int uet_ref_query_qp_semantics(struct ib_device *ibdev,
 	sem->max_rdma_waw_size = 0;
 	sem->max_pdu           = uet_ref_rd0(dev, UET_DEV_REG_MAX_PAYLOAD);
 	sem->imm_data_size     = 64;
-	sem->usage_flags       = 0;
+	/* an RDMA write with immediate completes unsolicited */
+	sem->usage_flags       = IB_UVERBS_QP_USAGE_IMM_DATA_NO_RQ;
 
 	return 0;
 }
